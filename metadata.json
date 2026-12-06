@@ -1,0 +1,6 @@
+{
+  "name": "CELINE",
+  "description": "License-verified access platform with role-segregated member, administrator, and owner governance.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
