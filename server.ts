@@ -11,16 +11,26 @@ import { createGameStatusStore } from './server/gameStatusStore';
 import { createGalleryStore } from './server/galleryStore';
 import { createDbStateSync } from './server/dbSync';
 
-async function startServer() {
-  const PORT = Number(process.env.PORT || 3000);
+let cachedApp: any = null;
+
+async function getApp() {
+  if (cachedApp) return cachedApp;
   const objectStore = await resolveObjectStoreFromEnv();
   const db = createDatabase();
   const dbSync = createDbStateSync(db, objectStore);
-  await dbSync.hydrateFromStore();
+  try {
+    await dbSync.hydrateFromStore();
+  } catch (err) {
+    console.error('Hydrate from store failed:', err);
+  }
 
   const jnkieClient = createJnkieClient();
   const configStore = createUserConfigStore(objectStore);
-  await configStore.validateDefaultTemplate();
+  try {
+    await configStore.validateDefaultTemplate();
+  } catch (err) {
+    console.error('Validate default template failed:', err);
+  }
 
   const gameStatusStore = createGameStatusStore(objectStore);
   const galleryStore = createGalleryStore(objectStore);
@@ -38,7 +48,7 @@ async function startServer() {
   const rootApp = express();
   rootApp.use(apiApp);
 
-  if (process.env.NODE_ENV !== 'production') {
+  if (process.env.NODE_ENV !== 'production' && !process.env.VERCEL) {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -52,14 +62,25 @@ async function startServer() {
     });
   }
 
-  rootApp.listen(PORT, '0.0.0.0', () => {
-    console.log(
-      `CELINE server listening on http://localhost:${PORT} (store=${objectStore.kind}:${objectStore.location})`
-    );
-  });
+  cachedApp = rootApp;
+  return cachedApp;
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start CELINE server:', err);
-  process.exit(1);
-});
+export default async function handler(req: any, res: any) {
+  const app = await getApp();
+  return app(req, res);
+}
+
+if (!process.env.VERCEL) {
+  const PORT = Number(process.env.PORT || 3000);
+  getApp()
+    .then((app) => {
+      app.listen(PORT, '0.0.0.0', () => {
+        console.log(`CELINE server listening on http://localhost:${PORT}`);
+      });
+    })
+    .catch((err) => {
+      console.error('Failed to start CELINE server:', err);
+      process.exit(1);
+    });
+}
