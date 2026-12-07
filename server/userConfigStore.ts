@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { validateConfigName } from './luaConfig';
+import { validateConfigName, DEFAULT_CELINE_CONFIG_LUA } from './luaConfig';
 import { createLocalObjectStore, type ObjectStore } from './objectStore';
 
 export interface VersionSnapshotMeta {
@@ -164,6 +164,11 @@ export function createUserConfigStore(
       }
     }
 
+    if (!options.localDefaultPath && DEFAULT_CELINE_CONFIG_LUA && DEFAULT_CELINE_CONFIG_LUA.trim().length > 0) {
+      await store.putText('default.lua', `${DEFAULT_CELINE_CONFIG_LUA}\n`);
+      return true;
+    }
+
     console.error(
       '========================================================================\n' +
         `CRITICAL STARTUP WARNING: Default Lua config template is MISSING!\n` +
@@ -186,6 +191,11 @@ export function createUserConfigStore(
         await store.putText('default.lua', `${localText}\n`);
         return localText;
       }
+    }
+
+    if (!options.localDefaultPath && DEFAULT_CELINE_CONFIG_LUA && DEFAULT_CELINE_CONFIG_LUA.trim().length > 0) {
+      await store.putText('default.lua', `${DEFAULT_CELINE_CONFIG_LUA}\n`);
+      return DEFAULT_CELINE_CONFIG_LUA;
     }
 
     console.error(

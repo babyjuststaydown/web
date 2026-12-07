@@ -6,15 +6,31 @@ export interface RateLimiterOptions {
 }
 
 export function extractClientIp(req: Request): string {
-  const xff = req.headers['x-forwarded-for'];
-  if (typeof xff === 'string' && xff.trim()) {
-    const first = xff.split(',')[0].trim();
-    if (first) return first;
-  } else if (Array.isArray(xff) && xff.length > 0 && xff[0]) {
-    const first = String(xff[0]).split(',')[0].trim();
-    if (first) return first;
+  try {
+    const xff = req.headers ? req.headers['x-forwarded-for'] : undefined;
+    if (typeof xff === 'string' && xff.trim()) {
+      const first = xff.split(',')[0].trim();
+      if (first) return first;
+    } else if (Array.isArray(xff) && xff.length > 0 && xff[0]) {
+      const first = String(xff[0]).split(',')[0].trim();
+      if (first) return first;
+    }
+
+    const xRealIp = req.headers ? req.headers['x-real-ip'] : undefined;
+    if (typeof xRealIp === 'string' && xRealIp.trim()) {
+      return xRealIp.trim();
+    }
+
+    if (req.socket && typeof req.socket.remoteAddress === 'string') {
+      return req.socket.remoteAddress;
+    }
+
+    const ip = req.ip;
+    if (ip) return ip;
+  } catch {
+    // fallback if req.connection is undefined in serverless wrapper
   }
-  return req.ip || req.socket?.remoteAddress || 'unknown';
+  return '127.0.0.1';
 }
 
 export class SlidingWindowRateLimiter {

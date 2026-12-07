@@ -100,7 +100,23 @@ export interface DeletedAccountRow {
 }
 
 export function createDatabase(dbPath?: string): DatabaseSync {
-  const resolvedPath = dbPath ?? process.env.CELINE_DB_PATH ?? path.resolve(process.cwd(), 'data', 'celine.db');
+  let resolvedPath = dbPath ?? process.env.CELINE_DB_PATH;
+  if (!resolvedPath) {
+    if (process.env.VERCEL) {
+      resolvedPath = path.resolve('/tmp', 'celine.db');
+      const seedDbPath = path.resolve(process.cwd(), 'data', 'celine.db');
+      if (!fs.existsSync(resolvedPath) && fs.existsSync(seedDbPath)) {
+        try {
+          fs.copyFileSync(seedDbPath, resolvedPath);
+        } catch (copyErr) {
+          console.error('Failed to copy bundled seed database to /tmp:', copyErr);
+        }
+      }
+    } else {
+      resolvedPath = path.resolve(process.cwd(), 'data', 'celine.db');
+    }
+  }
+
   if (resolvedPath !== ':memory:') {
     const dir = path.dirname(resolvedPath);
     if (!fs.existsSync(dir)) {

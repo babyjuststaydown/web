@@ -9,7 +9,7 @@ export interface ListedObject {
 }
 
 export interface ObjectStore {
-  readonly kind: 'gcs' | 'local';
+  readonly kind: 'gcs' | 'local' | 'postgres';
   readonly location: string;
   getText: (key: string) => Promise<string | null>;
   putText: (key: string, content: string) => Promise<void>;
@@ -190,8 +190,11 @@ export function createObjectStoreFromEnv(localFallbackDir?: string): ObjectStore
       return createGcsObjectStore(parsed.bucketName, parsed.prefix);
     }
   }
+  const defaultDir = process.env.VERCEL
+    ? path.resolve('/tmp', 'celine-config')
+    : path.resolve(process.cwd(), 'config');
   const resolvedDir = path.resolve(
-    localFallbackDir ?? process.env.CELINE_CONFIG_DIR ?? path.resolve(process.cwd(), 'config')
+    localFallbackDir ?? process.env.CELINE_CONFIG_DIR ?? defaultDir
   );
   return createLocalObjectStore(resolvedDir);
 }
@@ -204,8 +207,11 @@ export interface VerifyGcsStoreOptions {
 export async function resolveObjectStoreFromEnv(options: VerifyGcsStoreOptions = {}): Promise<ObjectStore> {
   const rawBucket = process.env.GCS_BUCKET?.trim();
   const rawPrefix = process.env.GCS_PREFIX?.trim() || '';
+  const defaultDir = process.env.VERCEL
+    ? path.resolve('/tmp', 'celine-config')
+    : path.resolve(process.cwd(), 'config');
   const resolvedDir = path.resolve(
-    options.localFallbackDir ?? process.env.CELINE_CONFIG_DIR ?? path.resolve(process.cwd(), 'config')
+    options.localFallbackDir ?? process.env.CELINE_CONFIG_DIR ?? defaultDir
   );
 
   if (!rawBucket) {

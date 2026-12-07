@@ -32,7 +32,14 @@ export async function apiFetch<T>(
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  const res = await fetch(path, {
+  const base = (import.meta.env.VITE_API_BASE_URL || '').trim().replace(/\/+$/, '');
+  const url = path.startsWith('http://') || path.startsWith('https://')
+    ? path
+    : base
+    ? `${base}${path.startsWith('/') ? path : `/${path}`}`
+    : path;
+
+  const res = await fetch(url, {
     method,
     headers,
     credentials: 'same-origin',

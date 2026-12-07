@@ -9,19 +9,51 @@ import { resolveObjectStoreFromEnv } from './server/objectStore';
 import { createUserConfigStore } from './server/userConfigStore';
 import { createGameStatusStore } from './server/gameStatusStore';
 import { createGalleryStore } from './server/galleryStore';
-import { createDbStateSync } from './server/dbSync';
+import { createDbStateSync, type DbStateSync } from './server/dbSync';
+import {
+  resolvePostgresUrl,
+  createPostgresPool,
+  initPostgresSchema,
+  migrateSqliteToPostgres,
+  createPostgresDbSync,
+  createPostgresObjectStore,
+} from './server/postgres';
+import type { ObjectStore } from './server/objectStore';
 
 let cachedApp: any = null;
 
 async function getApp() {
   if (cachedApp) return cachedApp;
-  const objectStore = await resolveObjectStoreFromEnv();
   const db = createDatabase();
-  const dbSync = createDbStateSync(db, objectStore);
-  try {
-    await dbSync.hydrateFromStore();
-  } catch (err) {
-    console.error('Hydrate from store failed:', err);
+  const pgUrl = resolvePostgresUrl();
+  let dbSync: DbStateSync | undefined;
+  let objectStore: ObjectStore | undefined;
+
+  if (pgUrl) {
+    try {
+      console.log('[CELINE] Connecting to persistent PostgreSQL database...');
+      const pool = createPostgresPool(pgUrl);
+      await initPostgresSchema(pool);
+      await migrateSqliteToPostgres(pool);
+      dbSync = createPostgresDbSync(db, pool);
+      objectStore = createPostgresObjectStore(pool);
+      await dbSync.hydrateFromStore();
+      console.log('[CELINE] Persistent PostgreSQL connected and synchronized successfully.');
+    } catch (pgErr) {
+      console.error('[CELINE] PostgreSQL connection failed, falling back to local store:', pgErr);
+    }
+  }
+
+  if (!objectStore) {
+    objectStore = await resolveObjectStoreFromEnv();
+  }
+  if (!dbSync) {
+    dbSync = createDbStateSync(db, objectStore);
+    try {
+      await dbSync.hydrateFromStore();
+    } catch (err) {
+      console.error('Hydrate from store failed:', err);
+    }
   }
 
   const jnkieClient = createJnkieClient();
