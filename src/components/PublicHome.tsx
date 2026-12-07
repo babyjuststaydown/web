@@ -4,7 +4,7 @@ import { apiFetch, formatDateTime, formatShortDate, safeExternalUrl } from '../l
 import type { AccountRole, PostCategory, PublicStatusResponse } from '../types';
 
 interface PublicHomeProps {
-  onNavigate: (route: '/' | '/login' | '/register' | '/dashboard') => void;
+  onNavigate: (route: '/' | '/status' | '/configs' | '/login' | '/register' | '/dashboard') => void;
   isAuthenticated: boolean;
   userRole: AccountRole | null;
   token: string | null;
@@ -136,14 +136,30 @@ export function PublicHome({
             >
               Home
             </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('/status')}
+              className="h-full flex items-center text-xs font-medium text-[#9AA2B1] hover:text-white border-b-2 border-transparent transition-colors whitespace-nowrap"
+            >
+              STATUS
+            </button>
             {isAuthenticated && (
-              <button
-                type="button"
-                onClick={() => onNavigate('/dashboard')}
-                className="h-full flex items-center text-xs font-medium text-[#9AA2B1] hover:text-white transition-colors whitespace-nowrap"
-              >
-                Dashboard
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/configs')}
+                  className="h-full flex items-center text-xs font-medium text-[#9AA2B1] hover:text-white border-b-2 border-transparent transition-colors whitespace-nowrap"
+                >
+                  CONFIGS
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('/dashboard')}
+                  className="h-full flex items-center text-xs font-medium text-[#9AA2B1] hover:text-white border-b-2 border-transparent transition-colors whitespace-nowrap"
+                >
+                  Dashboard
+                </button>
+              </>
             )}
           </nav>
         </header>
@@ -396,7 +412,7 @@ export function PublicHome({
                 <div>
                   <div className="text-[15px] font-semibold text-white">License Activation</div>
                   <div className="text-xs text-[#6E7685] mt-0.5">
-                    Register a new account with an unused JNKIE license key.
+                    Register a new account with an unused license key
                   </div>
                 </div>
                 <div className="flex items-center gap-5 shrink-0">

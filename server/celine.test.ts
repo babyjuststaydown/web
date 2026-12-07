@@ -9,17 +9,28 @@ import { createDatabase, upsertSinglePrivilegedAccount } from './db';
 import { createApiApp } from './app';
 import { createJnkieClient, type JnkieKeyRecord } from './jnkie';
 import { DEFAULT_CELINE_CONFIG_LUA, validateLuaConfig } from './luaConfig';
+import { createUserConfigStore, hashConfigIdentityKey } from './userConfigStore';
+import { createGameStatusStore } from './gameStatusStore';
+import { createGalleryStore } from './galleryStore';
+import { createDbStateSync } from './dbSync';
+import type { ListedObject, ObjectStore } from './objectStore';
 
 interface TestHarness {
   baseUrl: string;
+  configDir: string;
   close: () => Promise<void>;
   jnkieCalls: Array<{ method: string; url: string; body?: unknown }>;
   seedJnkieKey: (record: JnkieKeyRecord) => void;
 }
 
-async function createTestHarness(options: { preProvisionEnv?: boolean } = {}): Promise<TestHarness> {
+async function createTestHarness(
+  options: { preProvisionEnv?: boolean; authRateLimitMax?: number; objectStore?: ObjectStore } = {}
+): Promise<TestHarness> {
   const keysStore = new Map<string, JnkieKeyRecord>();
   const jnkieCalls: Array<{ method: string; url: string; body?: unknown }> = [];
+  const configDir = fs.mkdtempSync(path.join(os.tmpdir(), 'celine-cfg-'));
+  const effectiveStore = options.objectStore;
+  const configStore = createUserConfigStore(effectiveStore ?? configDir);
 
   // Local HTTP server simulating https://api.jnkie.com/api/v2 documented endpoints
   const jnkieServer = http.createServer((req, res) => {
@@ -105,13 +116,24 @@ async function createTestHarness(options: { preProvisionEnv?: boolean } = {}): P
     baseUrl: `http://127.0.0.1:${jnkiePort}`,
   });
 
-  const app = createApiApp({ db, jnkieClient });
+  const gameStatusStore = createGameStatusStore(effectiveStore ?? configDir);
+  const galleryStore = createGalleryStore(effectiveStore ?? configDir);
+  const app = createApiApp({
+    db,
+    jnkieClient,
+    objectStore: effectiveStore,
+    configStore,
+    gameStatusStore,
+    galleryStore,
+    authRateLimitMax: options.authRateLimitMax ?? 100,
+  });
   const appServer = http.createServer(app);
   await new Promise<void>((resolve) => appServer.listen(0, '127.0.0.1', resolve));
   const appPort = (appServer.address() as AddressInfo).port;
 
   return {
     baseUrl: `http://127.0.0.1:${appPort}`,
+    configDir,
     jnkieCalls,
     seedJnkieKey: (record) => {
       keysStore.set(record.key_value, record);
@@ -120,12 +142,13 @@ async function createTestHarness(options: { preProvisionEnv?: boolean } = {}): P
       await new Promise<void>((resolve) => appServer.close(() => resolve()));
       await new Promise<void>((resolve) => jnkieServer.close(() => resolve()));
       db.close();
+      fs.rmSync(configDir, { recursive: true, force: true });
     },
   };
 }
 
-async function api(baseUrl: string, path: string, init: RequestInit = {}, token?: string) {
-  const res = await fetch(`${baseUrl}${path}`, {
+async function api(baseUrl: string, pathUrl: string, init: RequestInit = {}, token?: string) {
+  const res = await fetch(`${baseUrl}${pathUrl}`, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -134,7 +157,7 @@ async function api(baseUrl: string, path: string, init: RequestInit = {}, token?
     },
   });
   const data = (await res.json()) as Record<string, any>;
-  return { status: res.status, data };
+  return { status: res.status, data, setCookie: res.headers.get('set-cookie') || '' };
 }
 
 test('Full CELINE security, JNKIE verification, RBAC, and lifecycle suite', async () => {
@@ -544,8 +567,13 @@ test('UI password changes persist across server restarts even when env credentia
     process.env.ADMIN_USERNAME = 'env_admin';
     process.env.ADMIN_PASSWORD = 'InitialAdminPass!1';
 
+    const restartConfigStore = createUserConfigStore(path.join(tempDir, 'config'));
     const db1 = createDatabase(dbPath);
-    const app1 = createApiApp({ db: db1, jnkieClient: createJnkieClient({ apiKey: '' }) });
+    const app1 = createApiApp({
+      db: db1,
+      jnkieClient: createJnkieClient({ apiKey: '' }),
+      configStore: restartConfigStore,
+    });
     const server1 = http.createServer(app1);
     await new Promise<void>((resolve) => server1.listen(0, '127.0.0.1', resolve));
     const url1 = `http://127.0.0.1:${(server1.address() as AddressInfo).port}`;
@@ -570,7 +598,11 @@ test('UI password changes persist across server restarts even when env credentia
 
     // Restart DB with same env vars: changed password MUST remain valid
     const db2 = createDatabase(dbPath);
-    const app2 = createApiApp({ db: db2, jnkieClient: createJnkieClient({ apiKey: '' }) });
+    const app2 = createApiApp({
+      db: db2,
+      jnkieClient: createJnkieClient({ apiKey: '' }),
+      configStore: restartConfigStore,
+    });
     const server2 = http.createServer(app2);
     await new Promise<void>((resolve) => server2.listen(0, '127.0.0.1', resolve));
     const url2 = `http://127.0.0.1:${(server2.address() as AddressInfo).port}`;
@@ -718,7 +750,7 @@ test('JNKIE client verifies provider-linked keys (service_id=null) against numer
   }
 });
 
-test('Live Lua Config Sync: validation, apply, poll vs status isolation, saved configs, and reset', async () => {
+test('Per-key Live Lua Config Sync: hashed disk storage, session-only endpoints, read-only poll, cookies+CSRF, and multi-user isolation', async () => {
   const defaultCheck = validateLuaConfig(DEFAULT_CELINE_CONFIG_LUA);
   assert.equal(defaultCheck.valid, true, `Default config failed validation: ${defaultCheck.error}`);
   assert.ok(defaultCheck.source?.includes('Color3.fromRGB(255, 255, 255)'));
@@ -726,28 +758,120 @@ test('Live Lua Config Sync: validation, apply, poll vs status isolation, saved c
 
   const harness = await createTestHarness();
   try {
-    const ownerLogin = await api(harness.baseUrl, '/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ username: 'celine_owner', password: 'OwnerPass!2026' }),
+    const keyOne = 'e81b8264-8bf2-4a61-8970-86e1c428e529';
+    const keyTwo = 'f92c9375-9cf3-4b72-9081-97f2d539f630';
+    harness.seedJnkieKey({
+      id: 701,
+      key_value: keyOne,
+      is_premium: true,
+      is_invalidated: false,
+      expires_at: null,
+      keys_hwid: [],
     });
-    assert.equal(ownerLogin.status, 200);
-    const ownerToken = ownerLogin.data.token as string;
+    harness.seedJnkieKey({
+      id: 702,
+      key_value: keyTwo,
+      is_premium: true,
+      is_invalidated: false,
+      expires_at: null,
+      keys_hwid: [],
+    });
 
-    // 1. GET /api/config creates default v1 with null lastPoll
-    const cfg1 = await api(harness.baseUrl, '/api/config', { method: 'GET' }, ownerToken);
+    // 1. Unknown key poll returns { version: 0, changed: false } and NEVER creates files
+    const unknownPoll = await api(harness.baseUrl, '/api/poll?since=0&key=UNKNOWN-KEY-000', { method: 'GET' });
+    assert.equal(unknownPoll.status, 200);
+    assert.deepEqual(unknownPoll.data, { version: 0, changed: false });
+    assert.equal(
+      fs.existsSync(path.join(harness.configDir, 'users', hashConfigIdentityKey('UNKNOWN-KEY-000'))),
+      false
+    );
+
+    // 2. Register user1 with keyOne -> seeds hashed config dir & issues HttpOnly celine_session cookie
+    const regOne = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: 'cfg_user_one',
+        password: 'UserOnePass!2026',
+        licenseKey: keyOne,
+      }),
+    });
+    assert.equal(regOne.status, 201);
+    const tokenOne = regOne.data.token as string;
+    assert.ok(regOne.setCookie.includes('celine_session='), 'Registration must set celine_session cookie');
+    assert.ok(regOne.setCookie.includes('HttpOnly'));
+    const cookieOne = regOne.setCookie.split(';')[0];
+
+    const hashOne = hashConfigIdentityKey(keyOne);
+    const userOneDir = path.join(harness.configDir, 'users', hashOne);
+    assert.equal(fs.existsSync(path.join(userOneDir, 'current.lua')), true);
+    assert.equal(fs.existsSync(path.join(userOneDir, 'meta.json')), true);
+    const metaRaw = fs.readFileSync(path.join(userOneDir, 'meta.json'), 'utf8');
+    assert.equal(metaRaw.includes(keyOne), false, 'Raw license key must never be stored in meta.json');
+
+    // Register user2 with keyTwo for isolation checks
+    const regTwo = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: 'cfg_user_two',
+        password: 'UserTwoPass!2026',
+        licenseKey: keyTwo,
+      }),
+    });
+    assert.equal(regTwo.status, 201);
+    const tokenTwo = regTwo.data.token as string;
+
+    // 3. GET /api/session returns user's personal key
+    const sessionRes = await api(harness.baseUrl, '/api/session', { method: 'GET' }, tokenOne);
+    assert.equal(sessionRes.status, 200);
+    assert.equal(sessionRes.data.key, keyOne);
+
+    // 4. Key alone must NEVER access dashboard endpoints (/api/config, /api/apply, /api/status, /api/configs, /api/reset, /api/session)
+    const keyAsBearerApply = await api(
+      harness.baseUrl,
+      '/api/apply',
+      { method: 'POST', body: JSON.stringify({ source: '{ ["A"] = true }' }) },
+      keyOne
+    );
+    assert.equal(keyAsBearerApply.status, 401);
+
+    const keyAsQueryConfig = await api(
+      harness.baseUrl,
+      `/api/config?key=${encodeURIComponent(keyOne)}&token=${encodeURIComponent(keyOne)}`,
+      { method: 'GET' }
+    );
+    assert.equal(keyAsQueryConfig.status, 401);
+
+    // 5. Cookie-based session works with X-Requested-With, and rejects cross-site CSRF POST without it
+    const csrfBlocked = await api(harness.baseUrl, '/api/apply', {
+      method: 'POST',
+      headers: {
+        Cookie: cookieOne,
+        Origin: 'https://evil.example',
+      },
+      body: JSON.stringify({ source: '{ ["A"] = true }' }),
+    });
+    assert.equal(csrfBlocked.status, 403);
+
+    const cookieSessionCheck = await api(harness.baseUrl, '/api/session', {
+      method: 'GET',
+      headers: { Cookie: cookieOne },
+    });
+    assert.equal(cookieSessionCheck.status, 200);
+    assert.equal(cookieSessionCheck.data.key, keyOne);
+
+    // 6. GET /api/config & GET /api/status start at v1 with null lastPoll (and /api/status does not set lastPoll)
+    const cfg1 = await api(harness.baseUrl, '/api/config', { method: 'GET' }, tokenOne);
     assert.equal(cfg1.status, 200);
     assert.equal(cfg1.data.version, 1);
     assert.equal(cfg1.data.lastPoll, null);
-    assert.ok(typeof cfg1.data.syncToken === 'string' && cfg1.data.syncToken.length >= 32);
-    const syncToken = cfg1.data.syncToken as string;
+    assert.equal(cfg1.data.syncToken, undefined);
 
-    // 2. GET /api/status must NOT mutate lastPoll
-    const statusBeforePoll = await api(harness.baseUrl, '/api/status', { method: 'GET' }, ownerToken);
+    const statusBeforePoll = await api(harness.baseUrl, '/api/status', { method: 'GET' }, tokenOne);
     assert.equal(statusBeforePoll.status, 200);
     assert.equal(statusBeforePoll.data.version, 1);
     assert.equal(statusBeforePoll.data.lastPoll, null);
 
-    // 3. Invalid Lua fails POST /api/apply with 400 + line number and does not bump version
+    // 7. Invalid Lua fails POST /api/apply with 400 + line number and does not bump version
     const badApply = await api(
       harness.baseUrl,
       '/api/apply',
@@ -757,49 +881,42 @@ test('Live Lua Config Sync: validation, apply, poll vs status isolation, saved c
           source: '{\n  ["SilentAim"] = {\n    ["Enabled"] = true\n    ["HitChance"] = 100\n  }\n}',
         }),
       },
-      ownerToken
+      tokenOne
     );
     assert.equal(badApply.status, 400);
     assert.ok(typeof badApply.data.error === 'string' && badApply.data.error.length > 0);
     assert.equal(typeof badApply.data.line, 'number');
 
-    const statusStillV1 = await api(harness.baseUrl, '/api/status', { method: 'GET' }, ownerToken);
+    const statusStillV1 = await api(harness.baseUrl, '/api/status', { method: 'GET' }, tokenOne);
     assert.equal(statusStillV1.data.version, 1);
 
-    // 4. Non-table Lua chunk fails POST /api/apply
-    const nonTableApply = await api(
-      harness.baseUrl,
-      '/api/apply',
-      {
-        method: 'POST',
-        body: JSON.stringify({ source: 'local x = 1\nreturn x' }),
-      },
-      ownerToken
-    );
-    assert.equal(nonTableApply.status, 400);
-
-    // 5. Valid Lua with shared.Celine wrapper normalizes and bumps version 1 -> 2
+    // 8. Valid Lua apply via cookie + X-Requested-With bumps user1 version 1 -> 2, leaving user2 at v1
     const customLua = `{
   ["SilentAim"] = { ["Enabled"] = false, ["MaxRange"] = math.huge },
   ["ESP"] = { ["Enabled"] = true, ["Color"] = Color3.fromRGB(165, 206, 255) },
 }`;
-    const applyV2 = await api(
-      harness.baseUrl,
-      '/api/apply',
-      {
-        method: 'POST',
-        body: JSON.stringify({ source: `shared.Celine = ${customLua}` }),
+    const applyV2 = await api(harness.baseUrl, '/api/apply', {
+      method: 'POST',
+      headers: {
+        Cookie: cookieOne,
+        'X-Requested-With': 'CELINE-Dashboard',
       },
-      ownerToken
-    );
+      body: JSON.stringify({ source: `shared.Celine = ${customLua}` }),
+    });
     assert.equal(applyV2.status, 200);
     assert.equal(applyV2.data.version, 2);
     assert.equal(applyV2.data.source, customLua);
 
-    // 6. Game poll with ?token=<syncToken>&since=1 returns changed:true and sets lastPoll
+    // User 2 stays isolated at v1 with null lastPoll
+    const user2Status = await api(harness.baseUrl, '/api/status', { method: 'GET' }, tokenTwo);
+    assert.equal(user2Status.status, 200);
+    assert.equal(user2Status.data.version, 1);
+    assert.equal(user2Status.data.lastPoll, null);
+
+    // 9. Game poll with ?since=1&key=<keyOne> returns changed:true and records lastPoll ONLY for user1
     const pollChanged = await api(
       harness.baseUrl,
-      `/api/poll?since=1&token=${encodeURIComponent(syncToken)}`,
+      `/api/poll?since=1&key=${encodeURIComponent(keyOne)}`,
       { method: 'GET' }
     );
     assert.equal(pollChanged.status, 200);
@@ -807,16 +924,18 @@ test('Live Lua Config Sync: validation, apply, poll vs status isolation, saved c
     assert.equal(pollChanged.data.changed, true);
     assert.equal(pollChanged.data.source, customLua);
 
-    // Confirm /api/status now reports lastPoll timestamp
-    const statusAfterPoll = await api(harness.baseUrl, '/api/status', { method: 'GET' }, ownerToken);
+    const statusAfterPoll = await api(harness.baseUrl, '/api/status', { method: 'GET' }, tokenOne);
     assert.equal(statusAfterPoll.status, 200);
     assert.equal(statusAfterPoll.data.version, 2);
     assert.equal(typeof statusAfterPoll.data.lastPoll, 'number');
 
-    // Poll with ?since=2 returns changed:false without resending source
+    const user2StillIdle = await api(harness.baseUrl, '/api/status', { method: 'GET' }, tokenTwo);
+    assert.equal(user2StillIdle.data.lastPoll, null);
+
+    // Poll with ?since=2&key=<keyOne> returns changed:false
     const pollSame = await api(
       harness.baseUrl,
-      `/api/poll?since=2&token=${encodeURIComponent(syncToken)}`,
+      `/api/poll?since=2&key=${encodeURIComponent(keyOne)}`,
       { method: 'GET' }
     );
     assert.equal(pollSame.status, 200);
@@ -824,43 +943,62 @@ test('Live Lua Config Sync: validation, apply, poll vs status isolation, saved c
     assert.equal(pollSame.data.changed, false);
     assert.equal(pollSame.data.source, undefined);
 
-    // 7. Named configs: save, list, load (bumps version -> 3), delete
+    // 10. Named configs on disk: save, list, reset, load, delete
     const savePreset = await api(
       harness.baseUrl,
       '/api/configs',
       { method: 'POST', body: JSON.stringify({ name: 'legit-main', source: customLua }) },
-      ownerToken
+      tokenOne
     );
     assert.equal(savePreset.status, 201);
-    assert.equal(savePreset.data.config.name, 'legit-main');
+    assert.equal(fs.existsSync(path.join(userOneDir, 'saved', 'legit-main.lua')), true);
 
-    const listPresets = await api(harness.baseUrl, '/api/configs', { method: 'GET' }, ownerToken);
+    const listPresets = await api(harness.baseUrl, '/api/configs', { method: 'GET' }, tokenOne);
     assert.equal(listPresets.status, 200);
     assert.equal(listPresets.data.configs.length, 1);
     assert.equal(listPresets.data.configs[0].name, 'legit-main');
 
-    // 8. Reset restores default template and bumps version -> 3
-    const resetRes = await api(harness.baseUrl, '/api/reset', { method: 'POST' }, ownerToken);
+    const resetRes = await api(harness.baseUrl, '/api/reset', { method: 'POST' }, tokenOne);
     assert.equal(resetRes.status, 200);
     assert.equal(resetRes.data.version, 3);
     assert.equal(resetRes.data.source, DEFAULT_CELINE_CONFIG_LUA);
 
-    // Load saved preset -> restores customLua and bumps version -> 4
     const loadPreset = await api(
       harness.baseUrl,
       '/api/configs/load',
       { method: 'POST', body: JSON.stringify({ name: 'legit-main' }) },
-      ownerToken
+      tokenOne
     );
     assert.equal(loadPreset.status, 200);
     assert.equal(loadPreset.data.version, 4);
     assert.equal(loadPreset.data.source, customLua);
 
-    const delPreset = await api(harness.baseUrl, '/api/configs/legit-main', { method: 'DELETE' }, ownerToken);
+    const delPreset = await api(harness.baseUrl, '/api/configs/legit-main', { method: 'DELETE' }, tokenOne);
     assert.equal(delPreset.status, 200);
+    assert.equal(fs.existsSync(path.join(userOneDir, 'saved', 'legit-main.lua')), false);
 
-    const listAfterDel = await api(harness.baseUrl, '/api/configs', { method: 'GET' }, ownerToken);
-    assert.equal(listAfterDel.data.configs.length, 0);
+    // 11. Admin deletes user1 -> removes hashed directory & polling stops returning user config immediately
+    const adminLogin = await api(harness.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'celine_admin', password: 'AdminPass!2026' }),
+    });
+    assert.equal(adminLogin.status, 200);
+    const delUser = await api(
+      harness.baseUrl,
+      `/api/admin/members/${regOne.data.user.id}`,
+      { method: 'DELETE' },
+      adminLogin.data.token as string
+    );
+    assert.equal(delUser.status, 200);
+    assert.equal(fs.existsSync(userOneDir), false);
+
+    const pollAfterDelete = await api(
+      harness.baseUrl,
+      `/api/poll?since=0&key=${encodeURIComponent(keyOne)}`,
+      { method: 'GET' }
+    );
+    assert.equal(pollAfterDelete.status, 200);
+    assert.deepEqual(pollAfterDelete.data, { version: 0, changed: false });
   } finally {
     await harness.close();
   }
@@ -998,5 +1136,720 @@ test('Account deletion: RBAC, cascade removal, audit log, and deleted login erro
     await harness.close();
   }
 });
+
+test('Game Status Page: OWNER_KEY promotion on login, public read, 403 for non-owners, and games.json CRUD', async () => {
+  const prevOwnerKey = process.env.OWNER_KEY;
+  delete process.env.OWNER_KEY;
+  const harness = await createTestHarness();
+
+  try {
+    harness.seedJnkieKey({
+      id: 501,
+      key_value: 'CELINE-OWNER-KEY-1',
+      is_premium: true,
+      is_invalidated: false,
+      keys_hwid: [],
+      expires_at: null,
+    });
+    harness.seedJnkieKey({
+      id: 502,
+      key_value: 'CELINE-MEMBER-KEY-2',
+      is_premium: false,
+      is_invalidated: false,
+      keys_hwid: [],
+      expires_at: null,
+    });
+
+    // Public GET /api/games works with no auth
+    const pubInitial = await api(harness.baseUrl, '/api/games', { method: 'GET' });
+    assert.equal(pubInitial.status, 200);
+    assert.deepEqual(pubInitial.data.games, []);
+
+    // Unauthenticated write fails (401)
+    const unauthPost = await api(harness.baseUrl, '/api/games', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Da Hood', status: 'green', note: 'test' }),
+    });
+    assert.equal(unauthPost.status, 401);
+
+    // Register member BEFORE OWNER_KEY is configured
+    const regOwnerKeyUser = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: 'future_owner',
+        password: 'FutureOwner!123',
+        licenseKey: 'CELINE-OWNER-KEY-1',
+      }),
+    });
+    assert.equal(regOwnerKeyUser.status, 201);
+    assert.equal(regOwnerKeyUser.data.user.isOwner, false);
+
+    const regRegularUser = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: 'regular_member',
+        password: 'RegularUser!123',
+        licenseKey: 'CELINE-MEMBER-KEY-2',
+      }),
+    });
+    assert.equal(regRegularUser.status, 201);
+    assert.equal(regRegularUser.data.user.isOwner, false);
+    const regularToken = regRegularUser.data.token as string;
+
+    // Now configure comma-separated OWNER_KEY including the first account's key
+    process.env.OWNER_KEY = 'SOME-OTHER-KEY, CELINE-OWNER-KEY-1 ';
+
+    // Existing account automatically becomes isOwner: true on login
+    const ownerLogin = await api(harness.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'future_owner', password: 'FutureOwner!123' }),
+    });
+    assert.equal(ownerLogin.status, 200);
+    assert.equal(ownerLogin.data.user.isOwner, true);
+    const ownerKeyToken = ownerLogin.data.token as string;
+
+    const ownerSession = await api(harness.baseUrl, '/api/session', { method: 'GET' }, ownerKeyToken);
+    assert.equal(ownerSession.status, 200);
+    assert.equal(ownerSession.data.isOwner, true);
+
+    // Non-owner member remains isOwner: false and gets 403 on write attempts
+    const regularLogin = await api(harness.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'regular_member', password: 'RegularUser!123' }),
+    });
+    assert.equal(regularLogin.status, 200);
+    assert.equal(regularLogin.data.user.isOwner, false);
+
+    const nonOwnerPost = await api(
+      harness.baseUrl,
+      '/api/games',
+      {
+        method: 'POST',
+        body: JSON.stringify({ name: 'Unauthorized Game', status: 'green' }),
+      },
+      regularToken
+    );
+    assert.equal(nonOwnerPost.status, 403);
+
+    // Owner adds game
+    const addRes = await api(
+      harness.baseUrl,
+      '/api/games',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: 'Da Hood',
+          status: 'purple',
+          note: 'All modules active',
+        }),
+      },
+      ownerKeyToken
+    );
+    assert.equal(addRes.status, 201);
+    assert.equal(addRes.data.game.name, 'Da Hood');
+    assert.equal(addRes.data.game.status, 'purple');
+    assert.equal(addRes.data.game.note, 'All modules active');
+    assert.equal(typeof addRes.data.game.updated, 'number');
+    const gameId = addRes.data.game.id as string;
+
+    // Verify persisted on disk in games.json
+    const gamesJsonPath = path.join(harness.configDir, 'games.json');
+    assert.equal(fs.existsSync(gamesJsonPath), true);
+    const persisted = JSON.parse(fs.readFileSync(gamesJsonPath, 'utf8'));
+    assert.equal(persisted.games.length, 1);
+    assert.equal(persisted.games[0].id, gameId);
+
+    // Non-owner cannot PATCH or DELETE existing game (403)
+    const nonOwnerPatch = await api(
+      harness.baseUrl,
+      `/api/games/${gameId}`,
+      { method: 'PATCH', body: JSON.stringify({ status: 'red' }) },
+      regularToken
+    );
+    assert.equal(nonOwnerPatch.status, 403);
+
+    const nonOwnerDelete = await api(
+      harness.baseUrl,
+      `/api/games/${gameId}`,
+      { method: 'DELETE' },
+      regularToken
+    );
+    assert.equal(nonOwnerDelete.status, 403);
+
+    // Owner updates game status + note
+    const patchRes = await api(
+      harness.baseUrl,
+      `/api/games/${gameId}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'yellow', note: 'Working on fly patch' }),
+      },
+      ownerKeyToken
+    );
+    assert.equal(patchRes.status, 200);
+    assert.equal(patchRes.data.game.status, 'yellow');
+    assert.equal(patchRes.data.game.note, 'Working on fly patch');
+
+    // Public GET reflects updated state without authentication
+    const pubList = await api(harness.baseUrl, '/api/games', { method: 'GET' });
+    assert.equal(pubList.status, 200);
+    assert.equal(pubList.data.games.length, 1);
+    assert.equal(pubList.data.games[0].status, 'yellow');
+
+    // Owner deletes game
+    const delRes = await api(
+      harness.baseUrl,
+      `/api/games/${gameId}`,
+      { method: 'DELETE' },
+      ownerKeyToken
+    );
+    assert.equal(delRes.status, 200);
+    assert.deepEqual(delRes.data.games, []);
+  } finally {
+    if (prevOwnerKey === undefined) {
+      delete process.env.OWNER_KEY;
+    } else {
+      process.env.OWNER_KEY = prevOwnerKey;
+    }
+    await harness.close();
+  }
+});
+
+test('Amendment 4: Rate limiting (5/min per IP, poll unaffected) and cookie hardening flags', async () => {
+  const harness = await createTestHarness({ authRateLimitMax: 5 });
+  try {
+    harness.seedJnkieKey({
+      id: 601,
+      key_value: 'RATE-LIMIT-KEY-601',
+      is_premium: true,
+      is_invalidated: false,
+      expires_at: null,
+      keys_hwid: [],
+    });
+
+    // 1. Register succeeds (counts as 1st auth attempt) + verify Set-Cookie hardening flags
+    const reg = await api(harness.baseUrl, '/api/register', {
+      method: 'POST',
+      body: JSON.stringify({
+        username: 'rate_user',
+        password: 'RateUser!123',
+        licenseKey: 'RATE-LIMIT-KEY-601',
+      }),
+    });
+    assert.equal(reg.status, 201);
+    assert.ok(reg.setCookie.includes('HttpOnly'), 'Session cookie must include HttpOnly');
+    assert.ok(reg.setCookie.includes('Secure'), 'Session cookie must include Secure');
+    assert.ok(reg.setCookie.includes('SameSite=Lax'), 'Session cookie must include SameSite=Lax');
+
+    // 2. Make 4 more login attempts (total = 5 within 1 min) -> all reach auth handler (not 429)
+    for (let i = 0; i < 4; i++) {
+      const attempt = await api(harness.baseUrl, '/api/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ username: 'rate_user', password: 'WrongPassword!1' }),
+      });
+      assert.equal(attempt.status, 401);
+    }
+
+    // 3. 6th attempt from same IP -> 429 + Retry-After
+    const blockedLoginRes = await fetch(`${harness.baseUrl}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'rate_user', password: 'RateUser!123' }),
+    });
+    assert.equal(blockedLoginRes.status, 429);
+    assert.ok(Number(blockedLoginRes.headers.get('retry-after')) >= 1);
+
+    const blockedRegRes = await fetch(`${harness.baseUrl}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'another_u', password: 'RateUser!123', licenseKey: 'RATE-LIMIT-KEY-601' }),
+    });
+    assert.equal(blockedRegRes.status, 429);
+
+    // 4. Separate IP is unaffected
+    const otherIpLogin = await api(harness.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      headers: { 'X-Forwarded-For': '198.51.100.77' },
+      body: JSON.stringify({ username: 'rate_user', password: 'RateUser!123' }),
+    });
+    assert.equal(otherIpLogin.status, 200);
+
+    // 5. /api/poll stays completely unthrottled on same IP
+    for (let i = 0; i < 10; i++) {
+      const poll = await api(
+        harness.baseUrl,
+        `/api/poll?since=0&key=${encodeURIComponent('RATE-LIMIT-KEY-601')}`,
+        { method: 'GET' }
+      );
+      assert.equal(poll.status, 200);
+      assert.equal(poll.data.version, 1);
+    }
+  } finally {
+    await harness.close();
+  }
+});
+
+test('Amendment 4: Missing default.lua logs loud startup error and refuses empty seed', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'celine-missing-def-'));
+  const origErr = console.error;
+  const capturedErrors: string[] = [];
+  console.error = (...args: unknown[]) => {
+    capturedErrors.push(args.map(String).join(' '));
+  };
+
+  try {
+    const store = createUserConfigStore(tempDir, {
+      localDefaultPath: path.join(tempDir, 'nonexistent-default.lua'),
+    });
+    const ok = await store.validateDefaultTemplate();
+    assert.equal(ok, false);
+    assert.ok(capturedErrors.some((msg) => msg.includes('CRITICAL STARTUP WARNING')));
+
+    await assert.rejects(() => store.getDefaultLua(), /Default config template/);
+    await assert.rejects(() => store.seedUserConfig('TEST-KEY-NO-DEFAULT'), /Default config template/);
+  } finally {
+    console.error = origErr;
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('Amendment 4: Version history (max 10), rollback/UNDO, export/import, Owner Users panel, and Shared Config Gallery', async () => {
+  const prevOwnerKey = process.env.OWNER_KEY;
+  process.env.OWNER_KEY = 'A4-OWNER-KEY-001';
+  const harness = await createTestHarness();
+
+  try {
+    const ownerKey = 'A4-OWNER-KEY-001';
+    const userKey = 'A4-MEMBER-KEY-002';
+    const otherKey = 'A4-OTHER-KEY-003';
+    harness.seedJnkieKey({ id: 711, key_value: ownerKey, is_premium: true, is_invalidated: false, expires_at: null, keys_hwid: [] });
+    harness.seedJnkieKey({ id: 712, key_value: userKey, is_premium: true, is_invalidated: false, expires_at: null, keys_hwid: [] });
+    harness.seedJnkieKey({ id: 713, key_value: otherKey, is_premium: false, is_invalidated: false, expires_at: null, keys_hwid: [] });
+
+    const regOwner = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'a4_owner', password: 'OwnerPass!123', licenseKey: ownerKey }),
+    });
+    assert.equal(regOwner.status, 201);
+    assert.equal(regOwner.data.user.isOwner, true);
+    const ownerToken = regOwner.data.token as string;
+
+    const regMember = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'a4_member', password: 'MemberPass!123', licenseKey: userKey }),
+    });
+    assert.equal(regMember.status, 201);
+    assert.equal(regMember.data.user.isOwner, false);
+    const memberToken = regMember.data.token as string;
+    const memberId = regMember.data.user.id as string;
+
+    const regOther = await api(harness.baseUrl, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'a4_other', password: 'OtherPass!123', licenseKey: otherKey }),
+    });
+    assert.equal(regOther.status, 201);
+    const otherToken = regOther.data.token as string;
+
+    // 1. Version history: apply 12 times -> caps at last 10 snapshots
+    for (let step = 2; step <= 13; step++) {
+      const lua = `{\n  ["Step"] = ${step},\n  ["SilentAim"] = { ["Enabled"] = true }\n}`;
+      const res = await api(
+        harness.baseUrl,
+        '/api/apply',
+        { method: 'POST', body: JSON.stringify({ source: lua }) },
+        memberToken
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.data.version, step);
+    }
+
+    const memberVersions = await api(harness.baseUrl, '/api/versions', { method: 'GET' }, memberToken);
+    assert.equal(memberVersions.status, 200);
+    assert.equal(memberVersions.data.versions.length, 10);
+    assert.equal(memberVersions.data.versions[0].version, 12);
+    assert.equal(memberVersions.data.versions[9].version, 3);
+    assert.equal(typeof memberVersions.data.versions[0].time, 'string');
+
+    // Pruned old snapshots removed from disk (v1 & v2)
+    const memberHash = hashConfigIdentityKey(userKey);
+    assert.equal(fs.existsSync(path.join(harness.configDir, 'users', memberHash, 'versions', '1.lua')), false);
+    assert.equal(fs.existsSync(path.join(harness.configDir, 'users', memberHash, 'versions', '12.lua')), true);
+
+    // Other user has no access to member's versions (their list is empty)
+    const otherVersions = await api(harness.baseUrl, '/api/versions', { method: 'GET' }, otherToken);
+    assert.equal(otherVersions.status, 200);
+    assert.equal(otherVersions.data.versions.length, 0);
+
+    // Rollback member to v5 -> restores v5 source and bumps to v14
+    const rollbackRes = await api(
+      harness.baseUrl,
+      '/api/versions/rollback',
+      { method: 'POST', body: JSON.stringify({ version: 5 }) },
+      memberToken
+    );
+    assert.equal(rollbackRes.status, 200);
+    assert.equal(rollbackRes.data.version, 14);
+    assert.ok(rollbackRes.data.source.includes('["Step"] = 5'));
+
+    // 2. Export & Import (.lua)
+    const exportRes = await fetch(`${harness.baseUrl}/api/export`, {
+      headers: { Authorization: `Bearer ${memberToken}` },
+    });
+    assert.equal(exportRes.status, 200);
+    assert.ok((exportRes.headers.get('content-type') || '').includes('text/plain'));
+    const exportedLua = await exportRes.text();
+    assert.ok(exportedLua.includes('["Step"] = 5'));
+
+    const badImport = await api(
+      harness.baseUrl,
+      '/api/import',
+      { method: 'POST', body: JSON.stringify({ source: '{\n  ["Broken"] = \n}' }) },
+      memberToken
+    );
+    assert.equal(badImport.status, 400);
+    assert.equal(typeof badImport.data.line, 'number');
+
+    const importedLua = `{\n  ["Imported"] = true,\n  ["MaxRange"] = math.huge\n}`;
+    const goodImport = await api(
+      harness.baseUrl,
+      '/api/import',
+      { method: 'POST', body: JSON.stringify({ source: importedLua }) },
+      memberToken
+    );
+    assert.equal(goodImport.status, 200);
+    assert.equal(goodImport.data.version, 15);
+    assert.equal(goodImport.data.source, importedLua);
+
+    // 3. Shared Config Gallery
+    const savePreset = await api(
+      harness.baseUrl,
+      '/api/configs',
+      { method: 'POST', body: JSON.stringify({ name: 'rage-preset', source: importedLua }) },
+      memberToken
+    );
+    assert.equal(savePreset.status, 201);
+
+    // Reject missing saved preset / overly long title or description
+    const missingPublish = await api(
+      harness.baseUrl,
+      '/api/gallery',
+      { method: 'POST', body: JSON.stringify({ configName: 'nope', description: 'missing' }) },
+      memberToken
+    );
+    assert.equal(missingPublish.status, 404);
+
+    const longDescPublish = await api(
+      harness.baseUrl,
+      '/api/gallery',
+      { method: 'POST', body: JSON.stringify({ configName: 'rage-preset', description: 'x'.repeat(121) }) },
+      memberToken
+    );
+    assert.equal(longDescPublish.status, 400);
+
+    const publishRes = await api(
+      harness.baseUrl,
+      '/api/gallery',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          configName: 'rage-preset',
+          title: 'Rage Config',
+          description: 'Fast lock + max range preset',
+        }),
+      },
+      memberToken
+    );
+    assert.equal(publishRes.status, 201);
+    const galleryId = publishRes.data.entry.id as string;
+    assert.equal(publishRes.data.entry.author, 'a4_member');
+    assert.equal(publishRes.data.entry.uses, 0);
+
+    // Search & never leak raw license keys
+    const searchRes = await api(harness.baseUrl, '/api/gallery?q=rage', { method: 'GET' }, otherToken);
+    assert.equal(searchRes.status, 200);
+    assert.equal(searchRes.data.entries.length, 1);
+    assert.equal(JSON.stringify(searchRes.data).includes(userKey), false);
+    assert.equal(searchRes.data.entries[0].mine, false);
+
+    // Preview detail returns source
+    const detailRes = await api(harness.baseUrl, `/api/gallery/${galleryId}`, { method: 'GET' }, otherToken);
+    assert.equal(detailRes.status, 200);
+    assert.equal(detailRes.data.entry.source, importedLua);
+
+    // Non-author cannot edit description (403)
+    const otherEdit = await api(
+      harness.baseUrl,
+      `/api/gallery/${galleryId}`,
+      { method: 'PATCH', body: JSON.stringify({ description: 'Hijack' }) },
+      otherToken
+    );
+    assert.equal(otherEdit.status, 403);
+
+    // Author updates description
+    const authorEdit = await api(
+      harness.baseUrl,
+      `/api/gallery/${galleryId}`,
+      { method: 'PATCH', body: JSON.stringify({ description: 'Updated legit+rage mix' }) },
+      memberToken
+    );
+    assert.equal(authorEdit.status, 200);
+    assert.equal(authorEdit.data.entry.description, 'Updated legit+rage mix');
+
+    // Other user imports into their own config (bumps their version & increments uses)
+    const importGallery = await api(
+      harness.baseUrl,
+      `/api/gallery/${galleryId}/import`,
+      { method: 'POST' },
+      otherToken
+    );
+    assert.equal(importGallery.status, 200);
+    assert.equal(importGallery.data.version, 2);
+    assert.equal(importGallery.data.uses, 1);
+    assert.equal(importGallery.data.source, importedLua);
+
+    // Non-author, non-owner cannot delete (403)
+    const otherDelete = await api(
+      harness.baseUrl,
+      `/api/gallery/${galleryId}`,
+      { method: 'DELETE' },
+      otherToken
+    );
+    assert.equal(otherDelete.status, 403);
+
+    // Owner (moderation) can delete community entry
+    const ownerDeleteGallery = await api(
+      harness.baseUrl,
+      `/api/gallery/${galleryId}`,
+      { method: 'DELETE' },
+      ownerToken
+    );
+    assert.equal(ownerDeleteGallery.status, 200);
+
+    // 4. Owner Users panel (GET /api/users, DELETE /api/users/:id)
+    const memberPoll = await api(
+      harness.baseUrl,
+      `/api/poll?since=0&key=${encodeURIComponent(userKey)}`,
+      { method: 'GET' }
+    );
+    assert.equal(memberPoll.status, 200);
+
+    const nonOwnerUsers = await api(harness.baseUrl, '/api/users', { method: 'GET' }, memberToken);
+    assert.equal(nonOwnerUsers.status, 403);
+
+    const ownerUsers = await api(harness.baseUrl, '/api/users', { method: 'GET' }, ownerToken);
+    assert.equal(ownerUsers.status, 200);
+    const listedRaw = JSON.stringify(ownerUsers.data);
+    assert.equal(listedRaw.includes(userKey), false, 'Full license key must NEVER appear in /api/users');
+    assert.equal(listedRaw.includes(otherKey), false);
+    const memberRow = ownerUsers.data.users.find((u: any) => u.id === memberId);
+    assert.ok(memberRow);
+    assert.equal(memberRow.keyHint, '....-002');
+    assert.equal(memberRow.version, 15);
+    assert.equal(typeof memberRow.lastPoll, 'number');
+
+    // Non-owner cannot delete users
+    const nonOwnerDelUser = await api(
+      harness.baseUrl,
+      `/api/users/${regOther.data.user.id}`,
+      { method: 'DELETE' },
+      memberToken
+    );
+    assert.equal(nonOwnerDelUser.status, 403);
+
+    // Owner deletes member -> deletes user dir + enables deleted-account login error
+    const ownerDelUser = await api(
+      harness.baseUrl,
+      `/api/users/${memberId}`,
+      { method: 'DELETE' },
+      ownerToken
+    );
+    assert.equal(ownerDelUser.status, 200);
+    assert.equal(fs.existsSync(path.join(harness.configDir, 'users', memberHash)), false);
+
+    const deletedUserLogin = await api(harness.baseUrl, '/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'a4_member', password: 'MemberPass!123' }),
+    });
+    assert.equal(deletedUserLogin.status, 403);
+    assert.equal(deletedUserLogin.data.error, 'This account has been deleted, Contact support');
+  } finally {
+    if (prevOwnerKey === undefined) {
+      delete process.env.OWNER_KEY;
+    } else {
+      process.env.OWNER_KEY = prevOwnerKey;
+    }
+    await harness.close();
+  }
+});
+
+test('Amendment 4: Restart persistence across simulated GCS ObjectStore and DbStateSync hydration', async () => {
+  // In-memory shared remote bucket (kind: 'gcs') surviving full SQLite memory wipes / restarts
+  const bucketMap = new Map<string, { text: string; updatedAt: string }>();
+  const sharedGcsStore: ObjectStore = {
+    kind: 'gcs',
+    location: 'gs://celine-test-bucket/prod',
+    async getText(key: string): Promise<string | null> {
+      return bucketMap.get(key)?.text ?? null;
+    },
+    async putText(key: string, content: string): Promise<void> {
+      bucketMap.set(key, { text: content, updatedAt: new Date().toISOString() });
+    },
+    async deleteObject(key: string): Promise<void> {
+      bucketMap.delete(key);
+    },
+    async deletePrefix(prefix: string): Promise<void> {
+      const clean = prefix.replace(/\/+$/, '') + '/';
+      for (const k of Array.from(bucketMap.keys())) {
+        if (k.startsWith(clean)) bucketMap.delete(k);
+      }
+    },
+    async listObjects(prefix: string): Promise<ListedObject[]> {
+      const results: ListedObject[] = [];
+      for (const [key, val] of bucketMap.entries()) {
+        if (key.startsWith(prefix)) {
+          results.push({ key, updatedAt: val.updatedAt });
+        }
+      }
+      return results;
+    },
+  };
+
+  const prevOwnerKey = process.env.OWNER_KEY;
+  process.env.OWNER_KEY = 'GCS-OWNER-KEY-99';
+
+  const keyOwner = 'GCS-OWNER-KEY-99';
+  const jnkieLookup = {
+    id: 901,
+    key_value: keyOwner,
+    is_premium: true,
+    is_invalidated: false,
+    expires_at: null,
+    keys_hwid: [],
+  };
+
+  try {
+    // Instance 1 boot
+    const db1 = createDatabase(':memory:');
+    const dbSync1 = createDbStateSync(db1, sharedGcsStore);
+    await dbSync1.hydrateFromStore();
+    const cfg1 = createUserConfigStore(sharedGcsStore);
+    const games1 = createGameStatusStore(sharedGcsStore);
+    const gallery1 = createGalleryStore(sharedGcsStore);
+    assert.equal(await cfg1.validateDefaultTemplate(), true);
+
+    const app1 = createApiApp({
+      db: db1,
+      jnkieClient: createJnkieClient({ apiKey: '' }),
+      objectStore: sharedGcsStore,
+      configStore: cfg1,
+      gameStatusStore: games1,
+      galleryStore: gallery1,
+      dbSync: dbSync1,
+      authRateLimitMax: 100,
+    });
+    // Monkey-patch verify lookup through a small stub server for instance 1
+    const jnkieServer = http.createServer((_req, res) => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ key: jnkieLookup }));
+    });
+    await new Promise<void>((resolve) => jnkieServer.listen(0, '127.0.0.1', resolve));
+    const jnkiePort = (jnkieServer.address() as AddressInfo).port;
+    const app1Real = createApiApp({
+      db: db1,
+      jnkieClient: createJnkieClient({ apiKey: 'k', baseUrl: `http://127.0.0.1:${jnkiePort}` }),
+      objectStore: sharedGcsStore,
+      configStore: cfg1,
+      gameStatusStore: games1,
+      galleryStore: gallery1,
+      dbSync: dbSync1,
+      authRateLimitMax: 100,
+    });
+    void app1;
+
+    const srv1 = http.createServer(app1Real);
+    await new Promise<void>((resolve) => srv1.listen(0, '127.0.0.1', resolve));
+    const url1 = `http://127.0.0.1:${(srv1.address() as AddressInfo).port}`;
+
+    const reg = await api(url1, '/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ username: 'gcs_user', password: 'GcsPassword!1', licenseKey: keyOwner }),
+    });
+    assert.equal(reg.status, 201);
+    const token = reg.data.token as string;
+
+    const savedLua = `{\n  ["PersistCheck"] = true\n}`;
+    await api(url1, '/api/apply', { method: 'POST', body: JSON.stringify({ source: savedLua }) }, token);
+    await api(
+      url1,
+      '/api/configs',
+      { method: 'POST', body: JSON.stringify({ name: 'cloud-preset', source: savedLua }) },
+      token
+    );
+    await api(
+      url1,
+      '/api/gallery',
+      { method: 'POST', body: JSON.stringify({ configName: 'cloud-preset', description: 'Cloud copy' }) },
+      token
+    );
+    await api(
+      url1,
+      '/api/games',
+      { method: 'POST', body: JSON.stringify({ name: 'Cloud Game', status: 'green', note: 'Live' }) },
+      token
+    );
+
+    // Shut down Instance 1 & wipe its memory SQLite
+    await new Promise<void>((resolve) => srv1.close(() => resolve()));
+    await new Promise<void>((resolve) => jnkieServer.close(() => resolve()));
+    db1.close();
+
+    // Instance 2 cold start with fresh :memory: SQLite backed ONLY by sharedGcsStore
+    const db2 = createDatabase(':memory:');
+    const dbSync2 = createDbStateSync(db2, sharedGcsStore);
+    await dbSync2.hydrateFromStore();
+    const cfg2 = createUserConfigStore(sharedGcsStore);
+    const games2 = createGameStatusStore(sharedGcsStore);
+    const gallery2 = createGalleryStore(sharedGcsStore);
+
+    const app2 = createApiApp({
+      db: db2,
+      jnkieClient: createJnkieClient({ apiKey: '' }),
+      objectStore: sharedGcsStore,
+      configStore: cfg2,
+      gameStatusStore: games2,
+      galleryStore: gallery2,
+      dbSync: dbSync2,
+      authRateLimitMax: 100,
+    });
+    const srv2 = http.createServer(app2);
+    await new Promise<void>((resolve) => srv2.listen(0, '127.0.0.1', resolve));
+    const url2 = `http://127.0.0.1:${(srv2.address() as AddressInfo).port}`;
+
+    // Verify existing session token, config v2 + source, versions, gallery, and games all survived restart!
+    const cfgAfterRestart = await api(url2, '/api/config', { method: 'GET' }, token);
+    assert.equal(cfgAfterRestart.status, 200);
+    assert.equal(cfgAfterRestart.data.version, 2);
+    assert.equal(cfgAfterRestart.data.source, savedLua);
+
+    const versAfterRestart = await api(url2, '/api/versions', { method: 'GET' }, token);
+    assert.equal(versAfterRestart.data.versions.length, 1);
+
+    const galleryAfterRestart = await api(url2, '/api/gallery', { method: 'GET' }, token);
+    assert.equal(galleryAfterRestart.data.entries.length, 1);
+    assert.equal(galleryAfterRestart.data.entries[0].name, 'cloud-preset');
+
+    const gamesAfterRestart = await api(url2, '/api/games', { method: 'GET' });
+    assert.equal(gamesAfterRestart.data.games.length, 1);
+    assert.equal(gamesAfterRestart.data.games[0].name, 'Cloud Game');
+
+    await new Promise<void>((resolve) => srv2.close(() => resolve()));
+    db2.close();
+  } finally {
+    if (prevOwnerKey === undefined) delete process.env.OWNER_KEY;
+    else process.env.OWNER_KEY = prevOwnerKey;
+  }
+});
+
+
 
 

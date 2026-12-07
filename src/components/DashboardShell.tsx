@@ -16,6 +16,8 @@ interface DashboardShellProps {
   headerFeedback?: string | null;
   onTabChange: (tabId: string) => void;
   onNavigateHome: () => void;
+  onNavigateStatus?: () => void;
+  onNavigateConfigs?: () => void;
   onLogout: () => void;
   onRefreshMe: () => Promise<void>;
   children: React.ReactNode;
@@ -46,6 +48,8 @@ export function DashboardShell({
   headerFeedback,
   onTabChange,
   onNavigateHome,
+  onNavigateStatus,
+  onNavigateConfigs,
   onLogout,
   onRefreshMe,
   children,
@@ -95,10 +99,28 @@ export function DashboardShell({
               <button
                 type="button"
                 onClick={onNavigateHome}
-                className="h-full flex items-center text-[13px] font-medium text-[#9AA2B1] hover:text-white transition-colors whitespace-nowrap shrink-0"
+                className="h-full flex items-center text-[13px] font-medium text-[#9AA2B1] hover:text-white border-b-2 border-transparent transition-colors whitespace-nowrap shrink-0"
               >
                 Home
               </button>
+              {onNavigateStatus && (
+                <button
+                  type="button"
+                  onClick={onNavigateStatus}
+                  className="h-full flex items-center text-[13px] font-medium text-[#9AA2B1] hover:text-white border-b-2 border-transparent transition-colors whitespace-nowrap shrink-0"
+                >
+                  STATUS
+                </button>
+              )}
+              {onNavigateConfigs && (
+                <button
+                  type="button"
+                  onClick={onNavigateConfigs}
+                  className="h-full flex items-center text-[13px] font-medium text-[#9AA2B1] hover:text-white border-b-2 border-transparent transition-colors whitespace-nowrap shrink-0"
+                >
+                  CONFIGS
+                </button>
+              )}
               {tabs.map((tab) => {
                 const isActive = activeTab === tab.id;
                 return (

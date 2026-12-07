@@ -11,6 +11,7 @@ export interface UserProfile {
   id: string;
   username: string;
   role: AccountRole;
+  isOwner?: boolean;
   isBanned: boolean;
   banReason: string | null;
   permissions: MemberPermissions;
@@ -79,6 +80,7 @@ export interface PublicStatusResponse {
     owner: boolean;
     admin: boolean;
   };
+  hasSession?: boolean;
 }
 
 export interface MeResponse {
@@ -132,8 +134,14 @@ export interface OwnerOverviewResponse {
 export interface ScriptConfigResponse {
   version: number;
   source: string;
-  syncToken: string;
   lastPoll: number | null;
+}
+
+export interface SessionInfoResponse {
+  key: string | null;
+  username: string;
+  role: AccountRole;
+  isOwner: boolean;
 }
 
 export interface ScriptApplyResponse {
@@ -150,4 +158,44 @@ export interface SavedConfigMeta {
   name: string;
   updatedAt: string;
 }
+
+export interface GameStatusItem {
+  id: string;
+  name: string;
+  status: 'purple' | 'green' | 'yellow' | 'red';
+  note: string;
+  updated: number;
+}
+
+export interface GamesStatusResponse {
+  games: GameStatusItem[];
+}
+
+export interface VersionSnapshotItem {
+  version: number;
+  time: string;
+}
+
+export interface GalleryEntryItem {
+  id: string;
+  name: string;
+  author: string;
+  description: string;
+  updated: number;
+  uses: number;
+  mine: boolean;
+}
+
+export interface GalleryEntryDetail extends GalleryEntryItem {
+  source: string;
+}
+
+export interface OwnerUserSummary {
+  id: string;
+  keyHint: string;
+  created: string;
+  lastPoll: number | null;
+  version: number;
+}
+
 

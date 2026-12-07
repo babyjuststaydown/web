@@ -1,12 +1,14 @@
 export class ApiError extends Error {
   status: number;
   code?: string;
+  data?: Record<string, unknown>;
 
-  constructor(message: string, status: number, code?: string) {
+  constructor(message: string, status: number, code?: string, data?: Record<string, unknown>) {
     super(message);
     this.name = 'ApiError';
     this.status = status;
     this.code = code;
+    this.data = data;
   }
 }
 
@@ -21,6 +23,7 @@ export async function apiFetch<T>(
   const { method = 'GET', body, token } = options;
   const headers: Record<string, string> = {
     Accept: 'application/json',
+    'X-Requested-With': 'CELINE-Dashboard',
   };
   if (body !== undefined) {
     headers['Content-Type'] = 'application/json';
@@ -32,6 +35,7 @@ export async function apiFetch<T>(
   const res = await fetch(path, {
     method,
     headers,
+    credentials: 'same-origin',
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
 
@@ -48,7 +52,7 @@ export async function apiFetch<T>(
         ? payload.error
         : `Request failed with status ${res.status}`;
     const code = typeof payload.code === 'string' ? payload.code : undefined;
-    throw new ApiError(message, res.status, code);
+    throw new ApiError(message, res.status, code, payload);
   }
 
   return payload as T;

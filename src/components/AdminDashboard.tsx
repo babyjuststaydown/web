@@ -17,6 +17,8 @@ interface AdminDashboardProps {
   settings: PlatformSettings;
   token: string;
   onNavigateHome: () => void;
+  onNavigateStatus?: () => void;
+  onNavigateConfigs?: () => void;
   onLogout: () => void;
   onRefreshMe: () => Promise<void>;
 }
@@ -27,6 +29,8 @@ export function AdminDashboard({
   settings,
   token,
   onNavigateHome,
+  onNavigateStatus,
+  onNavigateConfigs,
   onLogout,
   onRefreshMe,
 }: AdminDashboardProps) {
@@ -136,6 +140,8 @@ export function AdminDashboard({
       headerFeedback={headerFeedback}
       onTabChange={(id) => setActiveTab(id as 'dashboard' | 'config')}
       onNavigateHome={onNavigateHome}
+      onNavigateStatus={onNavigateStatus}
+      onNavigateConfigs={onNavigateConfigs}
       onLogout={onLogout}
       onRefreshMe={onRefreshMe}
     >

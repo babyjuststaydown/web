@@ -4,6 +4,7 @@ import { apiFetch, formatDateTime, formatShortDate, maskSecret } from '../lib/ap
 import type { JnkieIntegrationNote, LicenseRecord, NotificationItem, PlatformSettings, UserProfile } from '../types';
 import { DashboardShell } from './DashboardShell';
 import { ScriptConfigPanel } from './ScriptConfigPanel';
+import { OwnerUsersPanel } from './OwnerUsersPanel';
 
 interface MemberDashboardProps {
   user: UserProfile;
@@ -15,6 +16,8 @@ interface MemberDashboardProps {
   initialNotice?: string | null;
   onDismissInitialNotice?: () => void;
   onNavigateHome: () => void;
+  onNavigateStatus?: () => void;
+  onNavigateConfigs?: () => void;
   onLogout: () => void;
   onRefreshMe: () => Promise<void>;
 }
@@ -28,10 +31,12 @@ export function MemberDashboard({
   initialNotice,
   onDismissInitialNotice,
   onNavigateHome,
+  onNavigateStatus,
+  onNavigateConfigs,
   onLogout,
   onRefreshMe,
 }: MemberDashboardProps) {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'config'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'config' | 'users'>('dashboard');
   const [showKey, setShowKey] = useState(false);
   const [showHwid, setShowHwid] = useState(false);
   const [headerFeedback, setHeaderFeedback] = useState<string | null>(initialNotice ?? null);
@@ -152,12 +157,15 @@ export function MemberDashboard({
       tabs={[
         { id: 'dashboard', label: 'Dashboard' },
         { id: 'config', label: 'Script Config' },
+        ...(user.isOwner ? [{ id: 'users', label: 'Users' }] : []),
       ]}
       statusBannerTitle={statusTitle}
       statusBannerSubtitle={statusSubtitle}
       headerFeedback={headerFeedback}
-      onTabChange={(id) => setActiveTab(id as 'dashboard' | 'config')}
+      onTabChange={(id) => setActiveTab(id as 'dashboard' | 'config' | 'users')}
       onNavigateHome={onNavigateHome}
+      onNavigateStatus={onNavigateStatus}
+      onNavigateConfigs={onNavigateConfigs}
       onLogout={onLogout}
       onRefreshMe={onRefreshMe}
     >
@@ -195,6 +203,8 @@ export function MemberDashboard({
           licenseKey={license?.licenseKey}
           onFeedback={flashHeader}
         />
+      ) : activeTab === 'users' && user.isOwner ? (
+        <OwnerUsersPanel token={token} onFeedback={flashHeader} />
       ) : (
         /* Two Equal-Sized Side-by-Side Cards matching PRADA.WTF */
         <div className="grid grid-cols-1 md:grid-cols-2 gap-5 items-stretch">

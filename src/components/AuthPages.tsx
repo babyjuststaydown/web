@@ -11,7 +11,7 @@ interface AuthSuccessPayload {
 
 interface AuthPagesProps {
   mode: 'login' | 'register';
-  onNavigate: (route: '/' | '/login' | '/register' | '/dashboard') => void;
+  onNavigate: (route: '/' | '/status' | '/login' | '/register' | '/dashboard') => void;
   onAuthSuccess: (payload: AuthSuccessPayload & { source: 'login' | 'register' }) => void;
   publicStatus: PublicStatusResponse | null;
   onRefreshPublicStatus: () => Promise<void>;
@@ -187,6 +187,13 @@ export function AuthPages({
               className="h-full flex items-center text-xs font-medium text-[#9AA2B1] hover:text-white transition-colors whitespace-nowrap"
             >
               Home
+            </button>
+            <button
+              type="button"
+              onClick={() => onNavigate('/status')}
+              className="h-full flex items-center text-xs font-medium text-[#9AA2B1] hover:text-white transition-colors whitespace-nowrap"
+            >
+              STATUS
             </button>
           </nav>
         </header>

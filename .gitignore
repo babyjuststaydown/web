@@ -6,3 +6,8 @@ coverage/
 *.log
 .env*
 !.env.example
+config/users/
+config/games.json
+config/gallery/
+
+

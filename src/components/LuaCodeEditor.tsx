@@ -1,4 +1,4 @@
-import React, { useMemo, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 
 interface LuaCodeEditorProps {
   value: string;
@@ -202,6 +202,14 @@ export function LuaCodeEditor({ value, onChange, errorLine, readOnly = false }: 
     }
   }
 
+  useEffect(() => {
+    if (typeof errorLine === 'number' && errorLine > 0 && textareaRef.current) {
+      const targetTop = Math.max(0, (errorLine - 1) * 20 - 160);
+      textareaRef.current.scrollTop = targetTop;
+      syncScroll();
+    }
+  }, [errorLine]);
+
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
     if (readOnly) return;
     if (e.key === 'Tab') {
@@ -221,7 +229,11 @@ export function LuaCodeEditor({ value, onChange, errorLine, readOnly = false }: 
   }
 
   return (
-    <div className="relative flex h-[480px] bg-[#08090C] border border-[#1A1E27] rounded-[3px] overflow-hidden font-mono text-[12px] leading-[20px]">
+    <div
+      className={`relative flex h-[480px] bg-[#08090C] border border-[#1A1E27] rounded-[3px] overflow-hidden font-mono text-[12px] leading-[20px] transition-opacity ${
+        readOnly ? 'opacity-65' : ''
+      }`}
+    >
       {/* Line numbers gutter */}
       <div
         ref={gutterRef}
@@ -234,8 +246,9 @@ export function LuaCodeEditor({ value, onChange, errorLine, readOnly = false }: 
           return (
             <div
               key={lineNumber}
+              data-error-line={isError ? 'true' : undefined}
               className={`px-2.5 h-[20px] tabular-nums text-[11px] ${
-                isError ? 'bg-rose-500/20 text-rose-300 font-bold' : 'text-[#555D6C]'
+                isError ? 'bg-rose-500/25 text-rose-300 font-bold' : 'text-[#555D6C]'
               }`}
             >
               {lineNumber}
@@ -257,7 +270,9 @@ export function LuaCodeEditor({ value, onChange, errorLine, readOnly = false }: 
             return (
               <div
                 key={lineNumber}
-                className={`h-[20px] ${isError ? 'bg-rose-500/12 -mx-4 px-4' : ''}`}
+                className={`h-[20px] ${
+                  isError ? 'bg-rose-500/15 border-l-2 border-rose-400 -mx-4 px-4' : ''
+                }`}
               >
                 {tokens.length === 0 ? (
                   <span>{'\u200b'}</span>
@@ -280,12 +295,13 @@ export function LuaCodeEditor({ value, onChange, errorLine, readOnly = false }: 
           autoCapitalize="off"
           autoCorrect="off"
           readOnly={readOnly}
+          disabled={readOnly}
           value={value}
           onChange={(e) => onChange(e.target.value)}
           onScroll={syncScroll}
           onKeyDown={handleKeyDown}
           wrap="off"
-          className="relative z-10 w-full h-full py-3 px-4 bg-transparent text-transparent caret-[#A5CEFF] resize-none focus:outline-none whitespace-pre overflow-auto font-mono text-[12px] leading-[20px] selection:bg-[#89B4E8]/25"
+          className="relative z-10 w-full h-full py-3 px-4 bg-transparent text-transparent caret-[#A5CEFF] resize-none focus:outline-none whitespace-pre overflow-auto font-mono text-[12px] leading-[20px] selection:bg-[#89B4E8]/25 disabled:cursor-not-allowed"
         />
       </div>
     </div>

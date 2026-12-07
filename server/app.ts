@@ -14,23 +14,14 @@ import {
 import {
   addAuditLog,
   addNotification,
-  applyScriptConfig,
   clearDeletedAccountUsername,
   createPost,
-  deleteNamedScriptConfig,
   deletePost,
   findDeletedAccountByUsername,
-  findUserBySyncToken,
-  getOrCreateScriptConfig,
   getPlatformSettings,
   listPosts,
-  listSavedScriptConfigs,
-  loadNamedScriptConfig,
   parsePermissions,
   recordDeletedAccountAndRemoveUser,
-  recordScriptPoll,
-  resetScriptConfig,
-  saveNamedScriptConfig,
   updatePlatformSettings,
   upsertSinglePrivilegedAccount,
   type AccountRole,
@@ -42,24 +33,40 @@ import {
 } from './db';
 import { createJnkieClient, type JnkieClient } from './jnkie';
 import { validateConfigName, validateLuaConfig } from './luaConfig';
+import { createObjectStoreFromEnv, type ObjectStore } from './objectStore';
+import { createUserConfigStore, type UserConfigStore } from './userConfigStore';
+import { createGameStatusStore, type GameStatusStore } from './gameStatusStore';
+import { createGalleryStore, type GalleryStore } from './galleryStore';
+import type { DbStateSync } from './dbSync';
+import { createIpRateLimitMiddleware } from './rateLimit';
+import { validateGameInput } from '../src/lib/gameStatus';
 
 export interface AppDependencies {
   db: DatabaseSync;
   jnkieClient?: JnkieClient;
+  objectStore?: ObjectStore;
+  configStore?: UserConfigStore;
+  gameStatusStore?: GameStatusStore;
+  galleryStore?: GalleryStore;
+  dbSync?: DbStateSync;
+  ownerKeys?: string[];
+  authRateLimitMax?: number;
 }
 
 interface AuthedRequest extends Request {
   auth?: {
     user: UserRow;
     sessionId: string;
+    viaCookie?: boolean;
   };
 }
 
-function serializeUser(user: UserRow) {
+function serializeUser(user: UserRow, isOwner = false) {
   return {
     id: user.id,
     username: user.username,
     role: user.role,
+    isOwner: Boolean(isOwner),
     isBanned: Boolean(user.is_banned),
     banReason: user.ban_reason,
     permissions: parsePermissions(user.permissions_json),
@@ -99,7 +106,103 @@ function serializePost(post: PostRow) {
   };
 }
 
-export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDependencies) {
+const SESSION_COOKIE_NAME = 'celine_session';
+const SESSION_MAX_AGE_SECONDS = 7 * 24 * 60 * 60;
+
+function parseCookieValue(req: Request, name: string): string {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIndex = part.indexOf('=');
+    if (eqIndex <= 0) continue;
+    const key = part.slice(0, eqIndex).trim();
+    if (key !== name) continue;
+    const rawVal = part.slice(eqIndex + 1).trim();
+    try {
+      return decodeURIComponent(rawVal);
+    } catch {
+      return rawVal;
+    }
+  }
+  return '';
+}
+
+function setSessionCookie(res: Response, token: string) {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SECONDS}`
+  );
+}
+
+function clearSessionCookie(res: Response) {
+  res.setHeader(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0`
+  );
+}
+
+function isCookieCsrfSafe(req: Request): boolean {
+  const method = req.method.toUpperCase();
+  if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+    return true;
+  }
+
+  const forwardedHost = typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host'].split(',')[0].trim().toLowerCase()
+    : '';
+  const hostHeader = (forwardedHost || (typeof req.headers.host === 'string' ? req.headers.host.trim().toLowerCase() : ''));
+  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
+
+  if (originHeader) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      if (!hostHeader || originHost !== hostHeader) {
+        return false;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  const customHeader = typeof req.headers['x-requested-with'] === 'string'
+    ? req.headers['x-requested-with'].trim()
+    : '';
+  if (customHeader === 'CELINE-Dashboard') {
+    return true;
+  }
+
+  return Boolean(originHeader && hostHeader);
+}
+
+function asyncRoute(
+  fn: (req: AuthedRequest, res: Response, next: NextFunction) => Promise<void> | void
+) {
+  return (req: AuthedRequest, res: Response, next: NextFunction) => {
+    Promise.resolve(fn(req, res, next)).catch(next);
+  };
+}
+
+export function createApiApp({
+  db,
+  jnkieClient = createJnkieClient(),
+  objectStore,
+  configStore: providedConfigStore,
+  gameStatusStore: providedGameStatusStore,
+  galleryStore: providedGalleryStore,
+  dbSync,
+  ownerKeys,
+  authRateLimitMax = 5,
+}: AppDependencies) {
+  const effectiveStore = objectStore ?? createObjectStoreFromEnv();
+  const configStore = providedConfigStore ?? createUserConfigStore(effectiveStore);
+  const gameStatusStore = providedGameStatusStore ?? createGameStatusStore(effectiveStore);
+  const galleryStore = providedGalleryStore ?? createGalleryStore(effectiveStore);
+  const authRateLimiter = createIpRateLimitMiddleware({
+    windowMs: 60_000,
+    maxAttempts: authRateLimitMax,
+  });
+
   const app = express();
   app.use(express.json({ limit: '512kb' }));
 
@@ -113,7 +216,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     const token = generateSessionToken();
     const tokenHash = hashSessionToken(token);
     const now = new Date();
-    const expires = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+    const expires = new Date(now.getTime() + SESSION_MAX_AGE_SECONDS * 1000);
     db.prepare(`
       INSERT INTO sessions (id, user_id, token_hash, created_at, expires_at, last_seen_at)
       VALUES (?, ?, ?, ?, ?, ?)
@@ -121,52 +224,170 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     return token;
   }
 
-  function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required.' });
-      return;
-    }
+  function safeEqualStrings(a: string, b: string): boolean {
+    const aBuf = Buffer.from(a);
+    const bBuf = Buffer.from(b);
+    if (aBuf.length !== bBuf.length) return false;
+    return crypto.timingSafeEqual(aBuf, bBuf);
+  }
 
-    const token = authHeader.slice('Bearer '.length).trim();
-    if (!token) {
-      res.status(401).json({ error: 'Authentication token missing.' });
-      return;
-    }
-
+  async function authenticateSessionToken(
+    token: string,
+    viaCookie: boolean,
+    req: AuthedRequest,
+    res: Response
+  ): Promise<boolean> {
     const tokenHash = hashSessionToken(token);
-    const session = db
+    let session = db
       .prepare('SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?')
       .get(tokenHash) as { id: string; user_id: string; expires_at: string } | undefined;
 
+    if (!session && dbSync) {
+      await dbSync.refreshIfStale();
+      session = db
+        .prepare('SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?')
+        .get(tokenHash) as { id: string; user_id: string; expires_at: string } | undefined;
+    }
+
     if (!session) {
       res.status(401).json({ error: 'Invalid or expired session.' });
-      return;
+      return false;
     }
 
     if (Date.parse(session.expires_at) <= Date.now()) {
       db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
       res.status(401).json({ error: 'Session expired. Please sign in again.' });
-      return;
+      return false;
+    }
+
+    if (viaCookie && !isCookieCsrfSafe(req)) {
+      res.status(403).json({ error: 'CSRF validation failed.' });
+      return false;
     }
 
     const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.user_id) as UserRow | undefined;
     if (!user) {
       res.status(401).json({ error: 'Account no longer exists.' });
-      return;
+      return false;
     }
 
     if (user.is_banned) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
+      await dbSync?.flushToStore();
       res.status(403).json({
         error: user.ban_reason ? `Account suspended: ${user.ban_reason}` : 'This account is suspended.',
       });
-      return;
+      return false;
     }
 
     db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(new Date().toISOString(), session.id);
-    req.auth = { user, sessionId: session.id };
-    next();
+    req.auth = { user, sessionId: session.id, viaCookie };
+    return true;
+  }
+
+  function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
+    Promise.resolve()
+      .then(async () => {
+        const authHeader = req.headers.authorization;
+        const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+        const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
+
+        if (bearerToken) {
+          if (await authenticateSessionToken(bearerToken, false, req, res)) {
+            next();
+          }
+          return;
+        }
+
+        if (cookieToken) {
+          if (await authenticateSessionToken(cookieToken, true, req, res)) {
+            next();
+          }
+          return;
+        }
+
+        res.status(401).json({ error: 'Authentication required.' });
+      })
+      .catch(next);
+  }
+
+  // Dashboard config routes are strictly session-scoped.
+  // DASHBOARD_TOKEN env var is admin-only fallback via Authorization: Bearer <DASHBOARD_TOKEN>.
+  function requireConfigSession(req: AuthedRequest, res: Response, next: NextFunction) {
+    Promise.resolve()
+      .then(async () => {
+        const authHeader = req.headers.authorization;
+        const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+        const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
+
+        if (bearerToken) {
+          const configuredDashToken = process.env.DASHBOARD_TOKEN?.trim();
+          if (configuredDashToken && safeEqualStrings(bearerToken, configuredDashToken)) {
+            const owner = db.prepare("SELECT * FROM users WHERE role = 'OWNER' LIMIT 1").get() as UserRow | undefined;
+            if (owner && !owner.is_banned) {
+              req.auth = { user: owner, sessionId: 'admin_dashboard_token', viaCookie: false };
+              next();
+              return;
+            }
+          }
+          if (await authenticateSessionToken(bearerToken, false, req, res)) {
+            next();
+          }
+          return;
+        }
+
+        if (cookieToken) {
+          if (await authenticateSessionToken(cookieToken, true, req, res)) {
+            next();
+          }
+          return;
+        }
+
+        res.status(401).json({ error: 'Authentication required.' });
+      })
+      .catch(next);
+  }
+
+  function resolveConfigIdentityKey(user: UserRow): string {
+    const license = db.prepare('SELECT license_key FROM licenses WHERE user_id = ?').get(user.id) as
+      | { license_key: string }
+      | undefined;
+    return license?.license_key || `account:${user.id}`;
+  }
+
+  function getConfiguredOwnerKeys(): string[] {
+    if (Array.isArray(ownerKeys)) {
+      return ownerKeys.map((k) => k.trim()).filter(Boolean);
+    }
+    const raw = process.env.OWNER_KEY ?? '';
+    return raw
+      .split(',')
+      .map((k) => k.trim())
+      .filter(Boolean);
+  }
+
+  function matchesOwnerKey(licenseKey: string | null | undefined): boolean {
+    if (!licenseKey) return false;
+    const keys = getConfiguredOwnerKeys();
+    for (const candidate of keys) {
+      if (safeEqualStrings(licenseKey, candidate)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function isOwnerAccount(user: UserRow, licenseKey?: string | null): boolean {
+    if (user.role === 'OWNER') return true;
+    const effectiveKey =
+      licenseKey !== undefined
+        ? licenseKey
+        : (
+            db.prepare('SELECT license_key FROM licenses WHERE user_id = ?').get(user.id) as
+              | { license_key: string }
+              | undefined
+          )?.license_key;
+    return matchesOwnerKey(effectiveKey);
   }
 
   function requireRole(...allowedRoles: AccountRole[]) {
@@ -183,95 +404,46 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     };
   }
 
-  function safeEqualStrings(a: string, b: string): boolean {
-    const aBuf = Buffer.from(a);
-    const bBuf = Buffer.from(b);
-    if (aBuf.length !== bBuf.length) return false;
-    return crypto.timingSafeEqual(aBuf, bBuf);
-  }
-
-  // Authenticates either a web dashboard session Bearer token OR a Roblox sync token (?token= / Bearer).
-  // If DASHBOARD_TOKEN env var is set, that static token is also accepted and maps to the Owner account.
-  function requireConfigAuth(req: AuthedRequest, res: Response, next: NextFunction) {
-    const authHeader = req.headers.authorization;
-    const bearerToken = authHeader?.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
-    const queryToken = typeof req.query.token === 'string' ? req.query.token.trim() : '';
-    const token = bearerToken || queryToken;
-
-    if (!token) {
-      res.status(401).json({ error: 'Authentication or sync token required.' });
+  function requireOwnerControls(req: AuthedRequest, res: Response, next: NextFunction) {
+    if (!req.auth) {
+      res.status(401).json({ error: 'Authentication required.' });
       return;
     }
-
-    // 1. Standard session Bearer token (web dashboard)
-    if (bearerToken) {
-      const tokenHash = hashSessionToken(bearerToken);
-      const session = db
-        .prepare('SELECT id, user_id, expires_at FROM sessions WHERE token_hash = ?')
-        .get(tokenHash) as { id: string; user_id: string; expires_at: string } | undefined;
-
-      if (session) {
-        if (Date.parse(session.expires_at) <= Date.now()) {
-          db.prepare('DELETE FROM sessions WHERE id = ?').run(session.id);
-          res.status(401).json({ error: 'Session expired. Please sign in again.' });
-          return;
-        }
-        const user = db.prepare('SELECT * FROM users WHERE id = ?').get(session.user_id) as UserRow | undefined;
-        if (!user) {
-          res.status(401).json({ error: 'Account no longer exists.' });
-          return;
-        }
-        if (user.is_banned) {
-          db.prepare('DELETE FROM sessions WHERE user_id = ?').run(user.id);
-          res.status(403).json({
-            error: user.ban_reason ? `Account suspended: ${user.ban_reason}` : 'This account is suspended.',
-          });
-          return;
-        }
-        db.prepare('UPDATE sessions SET last_seen_at = ? WHERE id = ?').run(new Date().toISOString(), session.id);
-        req.auth = { user, sessionId: session.id };
-        next();
-        return;
-      }
-    }
-
-    // 2. Per-user Roblox script sync token (?token=<syncToken> or Bearer <syncToken>)
-    const syncUser = findUserBySyncToken(db, token);
-    if (syncUser) {
-      if (syncUser.is_banned) {
-        res.status(403).json({
-          error: syncUser.ban_reason ? `Account suspended: ${syncUser.ban_reason}` : 'This account is suspended.',
-        });
-        return;
-      }
-      req.auth = { user: syncUser, sessionId: 'sync_token' };
-      next();
+    if (!isOwnerAccount(req.auth.user)) {
+      res.status(403).json({ error: 'Owner permissions required.' });
       return;
     }
-
-    // 3. Optional server-wide DASHBOARD_TOKEN fallback mapped to OWNER (if configured in env)
-    const configuredDashToken = process.env.DASHBOARD_TOKEN?.trim();
-    if (configuredDashToken && safeEqualStrings(token, configuredDashToken)) {
-      const owner = db.prepare("SELECT * FROM users WHERE role = 'OWNER' LIMIT 1").get() as UserRow | undefined;
-      if (owner && !owner.is_banned) {
-        req.auth = { user: owner, sessionId: 'dashboard_token' };
-        next();
-        return;
-      }
-    }
-
-    res.status(401).json({ error: 'Invalid or expired sync token.' });
+    next();
   }
 
   app.get('/api/health', (_req, res) => {
     res.json({ ok: true, service: 'CELINE' });
   });
 
-  app.get('/api/public/status', (_req, res) => {
+  app.get('/api/public/status', asyncRoute(async (req, res) => {
+    await dbSync?.refreshIfStale();
     const settings = getPlatformSettings(db);
     const ownerExists = Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'OWNER'").get());
     const adminExists = Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'ADMIN'").get());
     const posts = listPosts(db).map(serializePost);
+
+    let hasSession = false;
+    const cookieToken = parseCookieValue(req, SESSION_COOKIE_NAME);
+    if (cookieToken) {
+      const tokenHash = hashSessionToken(cookieToken);
+      const session = db
+        .prepare('SELECT user_id, expires_at FROM sessions WHERE token_hash = ?')
+        .get(tokenHash) as { user_id: string; expires_at: string } | undefined;
+      if (session && Date.parse(session.expires_at) > Date.now()) {
+        const user = db.prepare('SELECT is_banned FROM users WHERE id = ?').get(session.user_id) as
+          | { is_banned: number }
+          | undefined;
+        if (user && !user.is_banned) {
+          hasSession = true;
+        }
+      }
+    }
+
     res.json({
       jnkie: jnkieClient.getIntegrationNote(),
       settings,
@@ -281,15 +453,16 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
         owner: !ownerExists,
         admin: !adminExists,
       },
+      hasSession,
     });
-  });
+  }));
 
   app.get('/api/public/posts', (_req, res) => {
     res.json({ posts: listPosts(db).map(serializePost) });
   });
 
   // One-time bootstrap for single OWNER and single ADMIN when env vars are not pre-configured
-  app.post('/api/auth/bootstrap', (req, res) => {
+  app.post('/api/auth/bootstrap', asyncRoute(async (req, res) => {
     const ownerExists = Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'OWNER'").get());
     const adminExists = Boolean(db.prepare("SELECT 1 FROM users WHERE role = 'ADMIN'").get());
 
@@ -375,6 +548,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
         detail: 'Provisioned single Owner and Administrator authority accounts.',
       });
       db.exec('COMMIT');
+      await dbSync?.flushToStore();
 
       res.status(201).json({
         ok: true,
@@ -389,10 +563,11 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       const message = err instanceof Error ? err.message : 'Provisioning failed.';
       res.status(500).json({ error: message });
     }
-  });
+  }));
 
-  // Member registration: ONLY username, password, licenseKey
-  app.post('/api/auth/register', async (req, res) => {
+  // Member registration: ONLY username, password, licenseKey (rate limited per IP)
+  const registerHandler = asyncRoute(async (req, res) => {
+    await dbSync?.refreshIfStale();
     const settings = getPlatformSettings(db);
     if (!settings.registrationEnabled) {
       res.status(403).json({ error: 'Member registration is currently paused by platform administration.' });
@@ -540,15 +715,23 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     const token = createSessionForUser(userId);
     const createdUser = db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as unknown as UserRow;
     const createdLicense = db.prepare('SELECT * FROM licenses WHERE id = ?').get(licenseId) as unknown as LicenseRow;
+    await configStore.seedUserConfig(createdLicense.license_key);
+    await dbSync?.flushToStore();
+    setSessionCookie(res, token);
+
+    const isOwner = isOwnerAccount(createdUser, createdLicense.license_key);
 
     res.status(201).json({
       token,
-      user: serializeUser(createdUser),
+      user: serializeUser(createdUser, isOwner),
       license: serializeLicense(createdLicense),
     });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/register', authRateLimiter, registerHandler);
+  app.post('/api/register', authRateLimiter, registerHandler);
+
+  app.post('/api/auth/login', authRateLimiter, asyncRoute(async (req, res) => {
     const usernameCheck = validateUsername(req.body?.username);
     const passwordRaw = typeof req.body?.password === 'string' ? req.body.password : '';
     if (!usernameCheck.valid || !passwordRaw) {
@@ -557,9 +740,16 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     }
 
     const usernameLower = usernameCheck.value.toLowerCase();
-    const user = db
+    let user = db
       .prepare('SELECT * FROM users WHERE username_lower = ?')
       .get(usernameLower) as UserRow | undefined;
+
+    if (!user && dbSync) {
+      await dbSync.refreshIfStale();
+      user = db
+        .prepare('SELECT * FROM users WHERE username_lower = ?')
+        .get(usernameLower) as UserRow | undefined;
+    }
 
     if (!user) {
       const deleted = findDeletedAccountByUsername(db, usernameLower);
@@ -585,27 +775,48 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
 
     const token = createSessionForUser(user.id);
     const license = db.prepare('SELECT * FROM licenses WHERE user_id = ?').get(user.id) as LicenseRow | undefined;
+    await configStore.seedUserConfig(license?.license_key || `account:${user.id}`);
+    setSessionCookie(res, token);
+    const isOwner = isOwnerAccount(user, license?.license_key ?? null);
 
     addAuditLog(db, {
       actorId: user.id,
       actorUsername: user.username,
       action: 'LOGIN',
-      detail: `Signed in with role ${user.role}`,
+      detail: `Signed in with role ${user.role}${isOwner ? ' (owner)' : ''}`,
     });
+    await dbSync?.flushToStore();
 
     res.json({
       token,
-      user: serializeUser(user),
+      user: serializeUser(user, isOwner),
       license: serializeLicense(license),
     });
-  });
+  }));
 
-  app.post('/api/auth/logout', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/auth/logout', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
     if (req.auth) {
       db.prepare('DELETE FROM sessions WHERE id = ?').run(req.auth.sessionId);
+      await dbSync?.flushToStore();
     }
+    clearSessionCookie(res);
     res.json({ ok: true });
-  });
+  }));
+
+  app.get('/api/session', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const license = db.prepare('SELECT license_key FROM licenses WHERE user_id = ?').get(user.id) as
+      | { license_key: string }
+      | undefined;
+    await configStore.seedUserConfig(license?.license_key || `account:${user.id}`);
+    const isOwner = isOwnerAccount(user, license?.license_key ?? null);
+    res.json({
+      key: license?.license_key ?? null,
+      username: user.username,
+      role: user.role,
+      isOwner,
+    });
+  }));
 
   app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
     const user = req.auth!.user;
@@ -614,9 +825,10 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       .prepare('SELECT * FROM notifications WHERE user_id = ? ORDER BY created_at DESC LIMIT 20')
       .all(user.id) as unknown as NotificationRow[];
     const settings = getPlatformSettings(db);
+    const isOwner = isOwnerAccount(user, license?.license_key ?? null);
 
     res.json({
-      user: serializeUser(user),
+      user: serializeUser(user, isOwner),
       license: serializeLicense(license),
       notifications: notifications.map((n) => ({
         id: n.id,
@@ -632,7 +844,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
   });
 
   // Member actions
-  app.post('/api/member/verify-license', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/member/verify-license', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     const license = db.prepare('SELECT * FROM licenses WHERE user_id = ?').get(user.id) as LicenseRow | undefined;
 
@@ -648,6 +860,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
 
     if (license.expires_at && Date.parse(license.expires_at) <= Date.now()) {
       db.prepare("UPDATE licenses SET status = 'EXPIRED' WHERE id = ?").run(license.id);
+      await dbSync?.flushToStore();
       const expired = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
       res.json({ license: serializeLicense(expired), verified: false, message: 'License has expired.' });
       return;
@@ -666,6 +879,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
         } else if (remote.code === 'KEY_EXPIRED') {
           db.prepare("UPDATE licenses SET status = 'EXPIRED', last_verified_at = ? WHERE id = ?").run(now, license.id);
         }
+        await dbSync?.flushToStore();
         const refreshed = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
         res.json({ license: serializeLicense(refreshed), verified: false, message: remote.error });
         return;
@@ -676,6 +890,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
         remote.keyData?.expiresAt ?? license.expires_at,
         license.id
       );
+      await dbSync?.flushToStore();
       const updated = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
       res.json({ license: serializeLicense(updated), verified: true, message: 'License verified with JNKIE.' });
       return;
@@ -683,15 +898,16 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
 
     const now = new Date().toISOString();
     db.prepare('UPDATE licenses SET last_verified_at = ? WHERE id = ?').run(now, license.id);
+    await dbSync?.flushToStore();
     const updated = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
     res.json({
       license: serializeLicense(updated),
       verified: updated.status === 'ACTIVE',
       message: 'Local claim status active (JNKIE live re-check requires JNKIE_API_KEY).',
     });
-  });
+  }));
 
-  app.post('/api/member/bind-hwid', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/member/bind-hwid', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     const hwidRaw = typeof req.body?.hwid === 'string' ? req.body.hwid.trim() : '';
     if (hwidRaw.length < 6 || hwidRaw.length > 128 || /\s/.test(hwidRaw)) {
@@ -720,11 +936,12 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       license.id
     );
     addNotification(db, user.id, 'HWID bound', `Hardware identifier ${hwidRaw.slice(0, 12)}... linked.`, 'SECURITY');
+    await dbSync?.flushToStore();
     const updated = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
     res.json({ license: serializeLicense(updated) });
-  });
+  }));
 
-  app.post('/api/member/reset-hwid', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/member/reset-hwid', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     const perms = parsePermissions(user.permissions_json);
     if (user.role === 'MEMBER' && !perms.canSelfResetHwid) {
@@ -748,11 +965,12 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       license.id
     );
     addNotification(db, user.id, 'HWID reset', 'Your hardware binding has been cleared.', 'SECURITY');
+    await dbSync?.flushToStore();
     const updated = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
     res.json({ license: serializeLicense(updated) });
-  });
+  }));
 
-  app.post('/api/member/password', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/member/password', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
     const user = req.auth!.user;
     const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
     const newPasswordCheck = validatePassword(req.body?.newPassword);
@@ -780,13 +998,15 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       targetUserId: user.id,
       targetUsername: user.username,
     });
+    await dbSync?.flushToStore();
     res.json({ ok: true, message: 'Password updated successfully.' });
-  });
+  }));
 
-  app.post('/api/notifications/read-all', requireAuth, (req: AuthedRequest, res) => {
+  app.post('/api/notifications/read-all', requireAuth, asyncRoute(async (req: AuthedRequest, res) => {
     db.prepare('UPDATE notifications SET is_read = 1 WHERE user_id = ?').run(req.auth!.user.id);
+    await dbSync?.flushToStore();
     res.json({ ok: true });
-  });
+  }));
 
   // Admin endpoints (ADMIN & OWNER; Admin restricted to MEMBER targets only)
   app.get('/api/admin/members', requireAuth, requireRole('ADMIN', 'OWNER'), (req: AuthedRequest, res) => {
@@ -877,7 +1097,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     return target;
   }
 
-  app.post('/api/admin/members/:id/ban', requireAuth, requireRole('ADMIN', 'OWNER'), (req: AuthedRequest, res) => {
+  app.post('/api/admin/members/:id/ban', requireAuth, requireRole('ADMIN', 'OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     const target = resolveAdminTarget(actor, String(req.params.id), res);
     if (!target) return;
@@ -899,12 +1119,13 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       targetUsername: target.username,
       detail: reason || 'Suspended by administration',
     });
+    await dbSync?.flushToStore();
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id) as unknown as UserRow;
     res.json({ user: serializeUser(updated) });
-  });
+  }));
 
-  app.post('/api/admin/members/:id/unban', requireAuth, requireRole('ADMIN', 'OWNER'), (req: AuthedRequest, res) => {
+  app.post('/api/admin/members/:id/unban', requireAuth, requireRole('ADMIN', 'OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     const target = resolveAdminTarget(actor, String(req.params.id), res);
     if (!target) return;
@@ -919,16 +1140,17 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       targetUserId: target.id,
       targetUsername: target.username,
     });
+    await dbSync?.flushToStore();
 
     const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id) as unknown as UserRow;
     res.json({ user: serializeUser(updated) });
-  });
+  }));
 
   app.post(
     '/api/admin/members/:id/revoke-license',
     requireAuth,
     requireRole('ADMIN', 'OWNER'),
-    async (req: AuthedRequest, res) => {
+    asyncRoute(async (req: AuthedRequest, res) => {
       const actor = req.auth!.user;
       const target = resolveAdminTarget(actor, String(req.params.id), res);
       if (!target) return;
@@ -966,17 +1188,18 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
         targetUsername: target.username,
         detail: `Revoked key ${license.license_key.slice(0, 6)}...`,
       });
+      await dbSync?.flushToStore();
 
       const updated = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
       res.json({ license: serializeLicense(updated), jnkieSynced: !jnkieRes.skipped });
-    }
+    })
   );
 
   app.post(
     '/api/admin/members/:id/reset-hwid',
     requireAuth,
     requireRole('ADMIN', 'OWNER'),
-    async (req: AuthedRequest, res) => {
+    asyncRoute(async (req: AuthedRequest, res) => {
       const actor = req.auth!.user;
       const target = resolveAdminTarget(actor, String(req.params.id), res);
       if (!target) return;
@@ -1010,40 +1233,52 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
         targetUserId: target.id,
         targetUsername: target.username,
       });
+      await dbSync?.flushToStore();
 
       const updated = db.prepare('SELECT * FROM licenses WHERE id = ?').get(license.id) as unknown as LicenseRow;
       res.json({ license: serializeLicense(updated), jnkieSynced: !jnkieRes.skipped });
-    }
+    })
   );
 
-  app.delete('/api/admin/members/:id', requireAuth, requireRole('ADMIN', 'OWNER'), (req: AuthedRequest, res) => {
-    const actor = req.auth!.user;
-    const target = resolveAdminTarget(actor, String(req.params.id), res);
-    if (!target) return;
+  app.delete(
+    '/api/admin/members/:id',
+    requireAuth,
+    requireRole('ADMIN', 'OWNER'),
+    asyncRoute(async (req: AuthedRequest, res) => {
+      const actor = req.auth!.user;
+      const target = resolveAdminTarget(actor, String(req.params.id), res);
+      if (!target) return;
 
-    try {
-      db.exec('BEGIN IMMEDIATE');
-      recordDeletedAccountAndRemoveUser(db, target, actor.username);
-      addAuditLog(db, {
-        actorId: actor.id,
-        actorUsername: actor.username,
-        action: 'ACCOUNT_DELETED',
-        targetUserId: target.id,
-        targetUsername: target.username,
-        detail: `Deleted ${target.role} account`,
-      });
-      db.exec('COMMIT');
-      res.json({ ok: true, deletedUserId: target.id, username: target.username });
-    } catch (err) {
+      const targetLicense = db.prepare('SELECT license_key FROM licenses WHERE user_id = ?').get(target.id) as
+        | { license_key: string }
+        | undefined;
+
       try {
-        db.exec('ROLLBACK');
-      } catch {
-        // ignore rollback error
+        db.exec('BEGIN IMMEDIATE');
+        recordDeletedAccountAndRemoveUser(db, target, actor.username);
+        addAuditLog(db, {
+          actorId: actor.id,
+          actorUsername: actor.username,
+          action: 'ACCOUNT_DELETED',
+          targetUserId: target.id,
+          targetUsername: target.username,
+          detail: `Deleted ${target.role} account`,
+        });
+        db.exec('COMMIT');
+        await configStore.deleteUserConfigDir(targetLicense?.license_key || `account:${target.id}`);
+        await dbSync?.flushToStore();
+        res.json({ ok: true, deletedUserId: target.id, username: target.username });
+      } catch (err) {
+        try {
+          db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        const message = err instanceof Error ? err.message : 'Unable to delete account.';
+        res.status(500).json({ error: message });
       }
-      const message = err instanceof Error ? err.message : 'Unable to delete account.';
-      res.status(500).json({ error: message });
-    }
-  });
+    })
+  );
 
   // Owner-only endpoints
   app.get('/api/owner/overview', requireAuth, requireRole('OWNER'), (_req: AuthedRequest, res) => {
@@ -1086,7 +1321,7 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
     });
   });
 
-  app.post('/api/owner/posts', requireAuth, requireRole('OWNER'), (req: AuthedRequest, res) => {
+  app.post('/api/owner/posts', requireAuth, requireRole('OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim().toUpperCase() : '';
     if (rawCategory !== 'NEWS' && rawCategory !== 'UPDATES') {
@@ -1119,11 +1354,12 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       action: 'POST_CREATED',
       detail: `[${post.category}] ${post.title}`,
     });
+    await dbSync?.flushToStore();
 
     res.status(201).json({ post: serializePost(post) });
-  });
+  }));
 
-  app.delete('/api/owner/posts/:id', requireAuth, requireRole('OWNER'), (req: AuthedRequest, res) => {
+  app.delete('/api/owner/posts/:id', requireAuth, requireRole('OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     const postId = String(req.params.id);
     const removed = deletePost(db, postId);
@@ -1138,11 +1374,12 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       action: 'POST_DELETED',
       detail: `[${removed.category}] ${removed.title}`,
     });
+    await dbSync?.flushToStore();
 
     res.json({ ok: true, id: postId });
-  });
+  }));
 
-  app.patch('/api/owner/users/:id/permissions', requireAuth, requireRole('OWNER'), (req: AuthedRequest, res) => {
+  app.patch('/api/owner/users/:id/permissions', requireAuth, requireRole('OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     const target = db.prepare('SELECT * FROM users WHERE id = ?').get(String(req.params.id)) as UserRow | undefined;
     if (!target) {
@@ -1183,12 +1420,13 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       targetUsername: target.username,
       detail: JSON.stringify(updatedPerms),
     });
+    await dbSync?.flushToStore();
 
     const refreshed = db.prepare('SELECT * FROM users WHERE id = ?').get(target.id) as unknown as UserRow;
     res.json({ user: serializeUser(refreshed) });
-  });
+  }));
 
-  app.post('/api/owner/admin/rotate', requireAuth, requireRole('OWNER'), (req: AuthedRequest, res) => {
+  app.post('/api/owner/admin/rotate', requireAuth, requireRole('OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     const usernameCheck = validateUsername(req.body?.username);
     const passwordCheck = validatePassword(req.body?.password);
@@ -1220,11 +1458,12 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       targetUsername: updatedAdmin.username,
       detail: 'Replaced single Administrator credentials.',
     });
+    await dbSync?.flushToStore();
 
     res.json({ admin: serializeUser(updatedAdmin) });
-  });
+  }));
 
-  app.put('/api/owner/settings', requireAuth, requireRole('OWNER'), (req: AuthedRequest, res) => {
+  app.put('/api/owner/settings', requireAuth, requireRole('OWNER'), asyncRoute(async (req: AuthedRequest, res) => {
     const actor = req.auth!.user;
     let validatedDiscordUrl: string | undefined;
     if (req.body?.discordUrl !== undefined) {
@@ -1252,22 +1491,102 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       action: 'PLATFORM_SETTINGS_UPDATED',
       detail: `registration=${updated.registrationEnabled}, hwidRequired=${updated.requireHwidBinding}`,
     });
+    await dbSync?.flushToStore();
 
     res.json({ settings: updated });
-  });
+  }));
 
-  // Live Lua Script Config Sync API (Dashboard + Roblox game:HttpGet)
-  app.get('/api/config', requireConfigAuth, (req: AuthedRequest, res) => {
-    const row = getOrCreateScriptConfig(db, req.auth!.user.id);
+  // Owner User List Panel (accessible via OWNER_KEY or root OWNER)
+  app.get('/api/users', requireAuth, requireOwnerControls, asyncRoute(async (_req: AuthedRequest, res) => {
+    await dbSync?.refreshIfStale();
+    const rows = db
+      .prepare(`
+        SELECT u.id, u.role, u.created_at, l.license_key
+        FROM users u
+        LEFT JOIN licenses l ON l.user_id = u.id
+        WHERE u.role = 'MEMBER' OR l.license_key IS NOT NULL
+        ORDER BY u.created_at DESC
+      `)
+      .all() as Array<{
+        id: string;
+        role: string;
+        created_at: string;
+        license_key: string | null;
+      }>;
+
+    const users = await Promise.all(
+      rows.map(async (row) => {
+        const keyHint = row.license_key ? `....${row.license_key.slice(-4)}` : '....NONE';
+        const identityKey = row.license_key || `account:${row.id}`;
+        const status = await configStore.getUserStatusIfSeeded(identityKey);
+        return {
+          id: row.id,
+          keyHint,
+          created: row.created_at,
+          lastPoll: status?.lastPoll ?? null,
+          version: status?.version ?? 1,
+        };
+      })
+    );
+
+    res.json({ users });
+  }));
+
+  app.delete('/api/users/:id', requireAuth, requireOwnerControls, asyncRoute(async (req: AuthedRequest, res) => {
+    const actor = req.auth!.user;
+    const targetId = String(req.params.id ?? '').trim();
+    const target = db.prepare('SELECT * FROM users WHERE id = ?').get(targetId) as UserRow | undefined;
+    if (!target) {
+      res.status(404).json({ error: 'User not found.' });
+      return;
+    }
+    if (target.id === actor.id || target.role === 'OWNER') {
+      res.status(403).json({ error: 'Cannot delete the active owner account.' });
+      return;
+    }
+
+    const targetLicense = db.prepare('SELECT license_key FROM licenses WHERE user_id = ?').get(target.id) as
+      | { license_key: string }
+      | undefined;
+
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      recordDeletedAccountAndRemoveUser(db, target, actor.username);
+      addAuditLog(db, {
+        actorId: actor.id,
+        actorUsername: actor.username,
+        action: 'OWNER_USER_DELETED',
+        targetUserId: target.id,
+        targetUsername: target.username,
+        detail: 'Deleted user account and entire config directory',
+      });
+      db.exec('COMMIT');
+      await configStore.deleteUserConfigDir(targetLicense?.license_key || `account:${target.id}`);
+      await dbSync?.flushToStore();
+      res.json({ ok: true, deletedUserId: target.id });
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // ignore
+      }
+      const message = err instanceof Error ? err.message : 'Unable to delete user.';
+      res.status(500).json({ error: message });
+    }
+  }));
+
+  // Live Lua Script Config Sync API (Session-scoped dashboard + read-only key poll)
+  app.get('/api/config', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const state = await configStore.getUserConfig(identityKey);
     res.json({
-      version: row.version,
-      source: row.source,
-      syncToken: row.sync_token,
-      lastPoll: row.last_poll_ms,
+      version: state.version,
+      source: state.source,
+      lastPoll: state.lastPoll,
     });
-  });
+  }));
 
-  app.post('/api/apply', requireConfigAuth, (req: AuthedRequest, res) => {
+  app.post('/api/apply', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
     const validation = validateLuaConfig(req.body?.source);
     if (!validation.valid || !validation.source) {
       res.status(400).json({
@@ -1278,53 +1597,152 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       return;
     }
 
-    const updated = applyScriptConfig(db, req.auth!.user.id, validation.source);
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const updated = await configStore.applyUserConfig(identityKey, validation.source);
     addAuditLog(db, {
       actorId: req.auth!.user.id,
       actorUsername: req.auth!.user.username,
       action: 'SCRIPT_CONFIG_APPLIED',
       detail: `Applied live script config v${updated.version}`,
     });
+    await dbSync?.flushToStore();
 
     res.json({
       version: updated.version,
       source: updated.source,
     });
-  });
+  }));
 
-  // Poll endpoint intended exclusively for the in-game Luau loop (records lastPoll)
-  app.get('/api/poll', requireConfigAuth, (req: AuthedRequest, res) => {
-    const rawSince = req.query.since;
-    const since = typeof rawSince === 'string' && rawSince.trim() !== '' ? Number(rawSince) : 0;
-    const row = recordScriptPoll(db, req.auth!.user.id, Date.now());
+  app.get('/api/versions', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const versions = await configStore.listVersions(identityKey);
+    res.json({ versions });
+  }));
 
-    if (Number.isFinite(since) && since === row.version) {
-      res.json({ version: row.version, changed: false });
+  app.post('/api/versions/rollback', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const rawVer = Number(req.body?.version);
+    if (!Number.isInteger(rawVer) || rawVer < 1) {
+      res.status(400).json({ error: 'Valid target version integer is required.' });
       return;
     }
 
-    res.json({
-      version: row.version,
-      changed: true,
-      source: row.source,
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const rolledBack = await configStore.rollbackUserConfig(identityKey, rawVer);
+    if (!rolledBack) {
+      res.status(404).json({ error: `Snapshot v${rawVer} was not found in your version history.` });
+      return;
+    }
+
+    addAuditLog(db, {
+      actorId: req.auth!.user.id,
+      actorUsername: req.auth!.user.username,
+      action: 'SCRIPT_CONFIG_ROLLBACK',
+      detail: `Rolled back config from snapshot v${rawVer} to v${rolledBack.version}`,
     });
-  });
+    await dbSync?.flushToStore();
+
+    res.json({
+      version: rolledBack.version,
+      source: rolledBack.source,
+    });
+  }));
+
+  app.get('/api/export', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const state = await configStore.getUserConfig(identityKey);
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="celine-config.lua"');
+    res.send(state.source);
+  }));
+
+  app.post('/api/import', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const rawSource = typeof req.body === 'string' ? req.body : req.body?.source;
+    const validation = validateLuaConfig(rawSource);
+    if (!validation.valid || !validation.source) {
+      res.status(400).json({
+        error: validation.error || 'Invalid Lua configuration.',
+        line: validation.line ?? null,
+        column: validation.column ?? null,
+      });
+      return;
+    }
+
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const updated = await configStore.applyUserConfig(identityKey, validation.source);
+    addAuditLog(db, {
+      actorId: req.auth!.user.id,
+      actorUsername: req.auth!.user.username,
+      action: 'SCRIPT_CONFIG_IMPORTED',
+      detail: `Imported config file as v${updated.version}`,
+    });
+    await dbSync?.flushToStore();
+
+    res.json({
+      version: updated.version,
+      source: updated.source,
+    });
+  }));
+
+  // Read-only poll endpoint for the in-game Luau loop: &key=<SCRIPT_KEY>
+  // Unknown keys return { version: 0, changed: false } and never create or seed files.
+  app.get('/api/poll', asyncRoute(async (req, res) => {
+    const key = typeof req.query.key === 'string' ? req.query.key.trim() : '';
+    if (!key) {
+      res.json({ version: 0, changed: false });
+      return;
+    }
+
+    let row = db
+      .prepare(`
+        SELECT l.license_key, l.status AS license_status, u.is_banned
+        FROM licenses l
+        JOIN users u ON u.id = l.user_id
+        WHERE l.license_key = ?
+        LIMIT 1
+      `)
+      .get(key) as { license_key: string; license_status: string; is_banned: number } | undefined;
+
+    if (!row && dbSync) {
+      await dbSync.refreshIfStale();
+      row = db
+        .prepare(`
+          SELECT l.license_key, l.status AS license_status, u.is_banned
+          FROM licenses l
+          JOIN users u ON u.id = l.user_id
+          WHERE l.license_key = ?
+          LIMIT 1
+        `)
+        .get(key) as { license_key: string; license_status: string; is_banned: number } | undefined;
+    }
+
+    if (!row || row.is_banned || row.license_status !== 'ACTIVE' || !(await configStore.hasSeededConfig(row.license_key))) {
+      res.json({ version: 0, changed: false });
+      return;
+    }
+
+    const rawSince = req.query.since;
+    const since = typeof rawSince === 'string' && rawSince.trim() !== '' ? Number(rawSince) : 0;
+    const result = await configStore.pollUserConfig(row.license_key, since, Date.now());
+    res.json(result);
+  }));
 
   // Read-only status polling for the web dashboard (must NOT mutate lastPoll)
-  app.get('/api/status', requireConfigAuth, (req: AuthedRequest, res) => {
-    const row = getOrCreateScriptConfig(db, req.auth!.user.id);
+  app.get('/api/status', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const status = await configStore.getUserStatus(identityKey);
     res.json({
-      version: row.version,
-      lastPoll: row.last_poll_ms,
+      version: status.version,
+      lastPoll: status.lastPoll,
     });
-  });
+  }));
 
-  app.get('/api/configs', requireConfigAuth, (req: AuthedRequest, res) => {
-    const configs = listSavedScriptConfigs(db, req.auth!.user.id);
+  app.get('/api/configs', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const configs = await configStore.listSavedConfigs(identityKey);
     res.json({ configs });
-  });
+  }));
 
-  app.post('/api/configs', requireConfigAuth, (req: AuthedRequest, res) => {
+  app.post('/api/configs', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
     const nameCheck = validateConfigName(req.body?.name);
     if (!nameCheck.valid) {
       res.status(400).json({ error: nameCheck.error });
@@ -1341,18 +1759,20 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       return;
     }
 
-    const saved = saveNamedScriptConfig(db, req.auth!.user.id, nameCheck.value, luaCheck.source);
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const saved = await configStore.saveNamedConfig(identityKey, nameCheck.value, luaCheck.source);
     res.status(201).json({ config: saved });
-  });
+  }));
 
-  app.post('/api/configs/load', requireConfigAuth, (req: AuthedRequest, res) => {
+  app.post('/api/configs/load', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
     const nameCheck = validateConfigName(req.body?.name);
     if (!nameCheck.valid) {
       res.status(400).json({ error: nameCheck.error });
       return;
     }
 
-    const updated = loadNamedScriptConfig(db, req.auth!.user.id, nameCheck.value);
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const updated = await configStore.loadNamedConfig(identityKey, nameCheck.value);
     if (!updated) {
       res.status(404).json({ error: `Saved config "${nameCheck.value}" was not found.` });
       return;
@@ -1364,42 +1784,293 @@ export function createApiApp({ db, jnkieClient = createJnkieClient() }: AppDepen
       action: 'SCRIPT_CONFIG_LOADED',
       detail: `Loaded saved config "${nameCheck.value}" (v${updated.version})`,
     });
+    await dbSync?.flushToStore();
 
     res.json({
       version: updated.version,
       source: updated.source,
     });
-  });
+  }));
 
-  app.delete('/api/configs/:name', requireConfigAuth, (req: AuthedRequest, res) => {
+  app.delete('/api/configs/:name', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
     const nameCheck = validateConfigName(decodeURIComponent(String(req.params.name ?? '')));
     if (!nameCheck.valid) {
       res.status(400).json({ error: nameCheck.error });
       return;
     }
 
-    const deleted = deleteNamedScriptConfig(db, req.auth!.user.id, nameCheck.value);
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const deleted = await configStore.deleteNamedConfig(identityKey, nameCheck.value);
     if (!deleted) {
       res.status(404).json({ error: `Saved config "${nameCheck.value}" was not found.` });
       return;
     }
 
     res.json({ ok: true, name: nameCheck.value });
-  });
+  }));
 
-  app.post('/api/reset', requireConfigAuth, (req: AuthedRequest, res) => {
-    const updated = resetScriptConfig(db, req.auth!.user.id);
+  app.post('/api/reset', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const identityKey = resolveConfigIdentityKey(req.auth!.user);
+    const updated = await configStore.resetUserConfig(identityKey);
     addAuditLog(db, {
       actorId: req.auth!.user.id,
       actorUsername: req.auth!.user.username,
       action: 'SCRIPT_CONFIG_RESET',
       detail: `Restored default script config (v${updated.version})`,
     });
+    await dbSync?.flushToStore();
 
     res.json({
       version: updated.version,
       source: updated.source,
     });
+  }));
+
+  // Shared Config Gallery (session-scoped)
+  app.get('/api/gallery', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const q = typeof req.query.q === 'string' ? req.query.q.trim().toLowerCase() : '';
+    const allEntries = await galleryStore.listEntries(req.auth!.user.id);
+    const entries = q
+      ? allEntries.filter(
+          (entry) =>
+            entry.name.toLowerCase().includes(q) ||
+            entry.description.toLowerCase().includes(q) ||
+            entry.author.toLowerCase().includes(q)
+        )
+      : allEntries;
+    res.json({ entries });
+  }));
+
+  app.get('/api/gallery/:id', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const entry = await galleryStore.getEntry(id, req.auth!.user.id);
+    if (!entry) {
+      res.status(404).json({ error: 'Gallery config not found.' });
+      return;
+    }
+    res.json({ entry });
+  }));
+
+  app.post('/api/gallery', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const identityKey = resolveConfigIdentityKey(user);
+    const rawSavedName = typeof req.body?.configName === 'string' ? req.body.configName : req.body?.name;
+    const savedNameCheck = validateConfigName(rawSavedName);
+    if (!savedNameCheck.valid) {
+      res.status(400).json({ error: savedNameCheck.error });
+      return;
+    }
+
+    const displayName =
+      typeof req.body?.title === 'string' && req.body.title.trim()
+        ? req.body.title.trim()
+        : savedNameCheck.value;
+    const description = typeof req.body?.description === 'string' ? req.body.description : '';
+
+    const savedSource = await configStore.getSavedConfigSource(identityKey, savedNameCheck.value);
+    if (savedSource === null) {
+      res.status(404).json({ error: `Saved config "${savedNameCheck.value}" was not found in your saved presets.` });
+      return;
+    }
+
+    const luaCheck = validateLuaConfig(savedSource);
+    if (!luaCheck.valid || !luaCheck.source) {
+      res.status(400).json({
+        error: luaCheck.error || 'Saved config failed Lua validation.',
+        line: luaCheck.line ?? null,
+        column: luaCheck.column ?? null,
+      });
+      return;
+    }
+
+    const result = await galleryStore.publishEntry({
+      name: displayName,
+      authorId: user.id,
+      author: user.username,
+      description,
+      source: luaCheck.source,
+    });
+
+    if (result.ok === false) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+
+    addAuditLog(db, {
+      actorId: user.id,
+      actorUsername: user.username,
+      action: 'GALLERY_PUBLISHED',
+      detail: `Published "${result.entry.name}" to shared gallery`,
+    });
+    await dbSync?.flushToStore();
+
+    res.status(201).json({ entry: result.entry });
+  }));
+
+  app.patch('/api/gallery/:id', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const description = typeof req.body?.description === 'string' ? req.body.description : '';
+    const result = await galleryStore.updateDescription(id, req.auth!.user.id, description);
+    if (result.ok === false) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.json({ entry: result.entry });
+  }));
+
+  app.delete('/api/gallery/:id', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const id = String(req.params.id ?? '').trim();
+    const isOwner = isOwnerAccount(user);
+    const result = await galleryStore.deleteEntry(id, user.id, isOwner);
+    if (result.ok === false) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    addAuditLog(db, {
+      actorId: user.id,
+      actorUsername: user.username,
+      action: 'GALLERY_DELETED',
+      detail: `Removed gallery config ${id}`,
+    });
+    await dbSync?.flushToStore();
+    res.json({ ok: true, id });
+  }));
+
+  app.post('/api/gallery/:id/import', requireConfigSession, asyncRoute(async (req: AuthedRequest, res) => {
+    const user = req.auth!.user;
+    const id = String(req.params.id ?? '').trim();
+    const existing = await galleryStore.getEntry(id, user.id);
+    if (!existing) {
+      res.status(404).json({ error: 'Gallery config not found.' });
+      return;
+    }
+
+    const luaCheck = validateLuaConfig(existing.source);
+    if (!luaCheck.valid || !luaCheck.source) {
+      res.status(400).json({ error: luaCheck.error || 'Gallery config source is invalid Lua.' });
+      return;
+    }
+
+    const identityKey = resolveConfigIdentityKey(user);
+    const updated = await configStore.applyUserConfig(identityKey, luaCheck.source);
+    const imported = await galleryStore.importEntry(id);
+
+    addAuditLog(db, {
+      actorId: user.id,
+      actorUsername: user.username,
+      action: 'GALLERY_IMPORTED',
+      detail: `Imported gallery config "${existing.name}" as v${updated.version}`,
+    });
+    await dbSync?.flushToStore();
+
+    res.json({
+      version: updated.version,
+      source: updated.source,
+      uses: imported?.uses ?? existing.uses + 1,
+      name: existing.name,
+    });
+  }));
+
+  // Public read + Owner-editable Game Status Board (games.json)
+  app.get('/api/games', asyncRoute(async (_req, res) => {
+    res.json({ games: await gameStatusStore.listGames() });
+  }));
+
+  app.post('/api/games', requireAuth, requireOwnerControls, asyncRoute(async (req: AuthedRequest, res) => {
+    const validation = validateGameInput({
+      name: req.body?.name,
+      status: req.body?.status,
+      note: req.body?.note,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const game = await gameStatusStore.addGame(validation.value);
+    addAuditLog(db, {
+      actorId: req.auth!.user.id,
+      actorUsername: req.auth!.user.username,
+      action: 'GAME_STATUS_CREATED',
+      detail: `${game.name} (${game.status})`,
+    });
+    await dbSync?.flushToStore();
+
+    res.status(201).json({
+      game,
+      games: await gameStatusStore.listGames(),
+    });
+  }));
+
+  app.patch('/api/games/:id', requireAuth, requireOwnerControls, asyncRoute(async (req: AuthedRequest, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const games = await gameStatusStore.listGames();
+    const existing = games.find((g) => g.id === id);
+    if (!existing) {
+      res.status(404).json({ error: 'Game entry not found.' });
+      return;
+    }
+
+    const validation = validateGameInput({
+      name: req.body?.name !== undefined ? req.body.name : existing.name,
+      status: req.body?.status !== undefined ? req.body.status : existing.status,
+      note: req.body?.note !== undefined ? req.body.note : existing.note,
+    });
+    if (!validation.valid) {
+      res.status(400).json({ error: validation.error });
+      return;
+    }
+
+    const updated = await gameStatusStore.updateGame(id, validation.value);
+    if (!updated) {
+      res.status(404).json({ error: 'Game entry not found.' });
+      return;
+    }
+
+    addAuditLog(db, {
+      actorId: req.auth!.user.id,
+      actorUsername: req.auth!.user.username,
+      action: 'GAME_STATUS_UPDATED',
+      detail: `${updated.name} -> ${updated.status}`,
+    });
+    await dbSync?.flushToStore();
+
+    res.json({
+      game: updated,
+      games: await gameStatusStore.listGames(),
+    });
+  }));
+
+  app.delete('/api/games/:id', requireAuth, requireOwnerControls, asyncRoute(async (req: AuthedRequest, res) => {
+    const id = String(req.params.id ?? '').trim();
+    const games = await gameStatusStore.listGames();
+    const existing = games.find((g) => g.id === id);
+    if (!existing || !(await gameStatusStore.deleteGame(id))) {
+      res.status(404).json({ error: 'Game entry not found.' });
+      return;
+    }
+
+    addAuditLog(db, {
+      actorId: req.auth!.user.id,
+      actorUsername: req.auth!.user.username,
+      action: 'GAME_STATUS_DELETED',
+      detail: existing.name,
+    });
+    await dbSync?.flushToStore();
+
+    res.json({
+      ok: true,
+      id,
+      games: await gameStatusStore.listGames(),
+    });
+  }));
+
+  app.use((err: unknown, _req: Request, res: Response, _next: NextFunction) => {
+    const message = err instanceof Error ? err.message : 'Internal server error.';
+    if (!res.headersSent) {
+      res.status(500).json({ error: message });
+    }
   });
 
   return app;

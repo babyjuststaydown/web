@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import { DashboardShell } from './DashboardShell';
 import { ScriptConfigPanel } from './ScriptConfigPanel';
+import { OwnerUsersPanel } from './OwnerUsersPanel';
 
 interface OwnerDashboardProps {
   user: UserProfile;
@@ -18,6 +19,8 @@ interface OwnerDashboardProps {
   settings: PlatformSettings;
   token: string;
   onNavigateHome: () => void;
+  onNavigateStatus?: () => void;
+  onNavigateConfigs?: () => void;
   onLogout: () => void;
   onRefreshMe: () => Promise<void>;
   onRefreshPublicStatus: () => Promise<void>;
@@ -29,11 +32,13 @@ export function OwnerDashboard({
   settings,
   token,
   onNavigateHome,
+  onNavigateStatus,
+  onNavigateConfigs,
   onLogout,
   onRefreshMe,
   onRefreshPublicStatus,
 }: OwnerDashboardProps) {
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'config' | 'posts' | 'admin' | 'settings' | 'audit'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'config' | 'users' | 'posts' | 'admin' | 'settings' | 'audit'>('dashboard');
   const [overview, setOverview] = useState<OwnerOverviewResponse | null>(null);
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState<'ALL' | 'MEMBER' | 'ADMIN' | 'BANNED'>('ALL');
@@ -177,6 +182,7 @@ export function OwnerDashboard({
       tabs={[
         { id: 'dashboard', label: 'Dashboard' },
         { id: 'config', label: 'Script Config' },
+        { id: 'users', label: 'Users' },
         { id: 'posts', label: 'Posts' },
         { id: 'admin', label: 'Administrator' },
         { id: 'settings', label: 'Settings' },
@@ -187,6 +193,8 @@ export function OwnerDashboard({
       headerFeedback={headerFeedback}
       onTabChange={(id) => setActiveTab(id as typeof activeTab)}
       onNavigateHome={onNavigateHome}
+      onNavigateStatus={onNavigateStatus}
+      onNavigateConfigs={onNavigateConfigs}
       onLogout={onLogout}
       onRefreshMe={onRefreshMe}
     >
@@ -201,6 +209,10 @@ export function OwnerDashboard({
 
       {activeTab === 'config' && (
         <ScriptConfigPanel token={token} onFeedback={flashHeader} />
+      )}
+
+      {activeTab === 'users' && (
+        <OwnerUsersPanel token={token} onFeedback={flashHeader} />
       )}
 
       {activeTab === 'dashboard' && (

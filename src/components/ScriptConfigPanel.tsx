@@ -1,16 +1,15 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { Copy, Download, Eye, EyeOff, FolderOpen, RotateCcw, Save, Trash2 } from 'lucide-react';
-import { apiFetch, formatDateTime, maskSecret } from '../lib/api';
-import {
-  buildInGameSyncLua,
-  buildStarterScript,
-  INFINITE_RANGE_PATCH_LUA,
-} from '../lib/luaSyncSnippets';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Copy, Download, FolderOpen, RotateCcw, Save, Trash2, Undo2, Upload } from 'lucide-react';
+import { apiFetch, formatDateTime } from '../lib/api';
+import { evaluateConnectionGate } from '../lib/connectionGate';
+import { buildStarterScript } from '../lib/luaSyncSnippets';
 import type {
   SavedConfigMeta,
   ScriptApplyResponse,
   ScriptConfigResponse,
   ScriptStatusResponse,
+  SessionInfoResponse,
+  VersionSnapshotItem,
 } from '../types';
 import { LuaCodeEditor } from './LuaCodeEditor';
 
@@ -24,15 +23,19 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
   const [source, setSource] = useState('');
   const [savedSource, setSavedSource] = useState('');
   const [version, setVersion] = useState<number>(1);
-  const [syncToken, setSyncToken] = useState<string>('');
+  const [sessionKey, setSessionKey] = useState<string | null>(licenseKey ?? null);
   const [lastPoll, setLastPoll] = useState<number | null>(null);
+  const [wasConnected, setWasConnected] = useState(false);
   const [loading, setLoading] = useState(true);
   const [applying, setApplying] = useState(false);
+  const [undoing, setUndoing] = useState(false);
   const [resetting, setResetting] = useState(false);
+  const [importing, setImporting] = useState(false);
   const [confirmResetOpen, setConfirmResetOpen] = useState(false);
 
   const [configsOpen, setConfigsOpen] = useState(false);
   const [savedConfigs, setSavedConfigs] = useState<SavedConfigMeta[]>([]);
+  const [versions, setVersions] = useState<VersionSnapshotItem[]>([]);
   const [configNameInput, setConfigNameInput] = useState('');
   const [configsBusy, setConfigsBusy] = useState(false);
 
@@ -40,32 +43,47 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
   const [errorLine, setErrorLine] = useState<number | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
 
-  const [revealSyncUrl, setRevealSyncUrl] = useState(false);
-  const [snippetTab, setSnippetTab] = useState<'loader' | 'sync' | 'range'>('loader');
   const [nowMs, setNowMs] = useState(() => Date.now());
+  const importInputRef = useRef<HTMLInputElement | null>(null);
 
-  const appOrigin = typeof window !== 'undefined' ? window.location.origin : '';
+  const refreshVersions = useCallback(async () => {
+    try {
+      const res = await apiFetch<{ versions: VersionSnapshotItem[] }>('/api/versions', { token });
+      setVersions(res.versions);
+    } catch {
+      // ignore transient version list error
+    }
+  }, [token]);
 
   const loadConfig = useCallback(async () => {
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [cfg, cfgList] = await Promise.all([
+      const [cfg, st, cfgList, sessionInfo, verList] = await Promise.all([
         apiFetch<ScriptConfigResponse>('/api/config', { token }),
+        apiFetch<ScriptStatusResponse>('/api/status', { token }),
         apiFetch<{ configs: SavedConfigMeta[] }>('/api/configs', { token }),
+        apiFetch<SessionInfoResponse>('/api/session', { token }),
+        apiFetch<{ versions: VersionSnapshotItem[] }>('/api/versions', { token }),
       ]);
+      const nextLastPoll = st.lastPoll ?? cfg.lastPoll ?? null;
       setSource(cfg.source);
       setSavedSource(cfg.source);
-      setVersion(cfg.version);
-      setSyncToken(cfg.syncToken);
-      setLastPoll(cfg.lastPoll);
+      setVersion(st.version ?? cfg.version);
+      setLastPoll(nextLastPoll);
+      if (typeof nextLastPoll === 'number' && nextLastPoll > 0) {
+        setWasConnected(true);
+      }
+      setNowMs(Date.now());
       setSavedConfigs(cfgList.configs);
+      setVersions(verList.versions);
+      setSessionKey(sessionInfo.key ?? licenseKey ?? null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load script configuration.');
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [licenseKey, token]);
 
   useEffect(() => {
     loadConfig();
@@ -80,6 +98,9 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
         if (!active) return;
         setVersion(st.version);
         setLastPoll(st.lastPoll);
+        if (typeof st.lastPoll === 'number' && st.lastPoll > 0) {
+          setWasConnected(true);
+        }
         setNowMs(Date.now());
       } catch {
         // ignore transient poll failures
@@ -87,7 +108,7 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
     };
 
     const statusTimer = window.setInterval(pollStatus, 3000);
-    const clockTimer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    const clockTimer = window.setInterval(() => setNowMs(Date.now()), 500);
     return () => {
       active = false;
       window.clearInterval(statusTimer);
@@ -95,36 +116,47 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
     };
   }, [token]);
 
-  const isGameLive = Boolean(lastPoll && nowMs - lastPoll < 10_000);
+  const connectionGate = useMemo(
+    () => evaluateConnectionGate(lastPoll, nowMs, wasConnected),
+    [lastPoll, nowMs, wasConnected]
+  );
+  const isLocked = connectionGate.isLocked;
+  const isGameLive = connectionGate.state === 'CONNECTED';
   const isDirty = source !== savedSource;
   const lineCount = useMemo(() => source.split('\n').length, [source]);
 
-  const fullPollUrl = useMemo(() => {
-    if (!syncToken) return '';
-    return `${appOrigin}/api/poll?since=${version}&token=${syncToken}`;
-  }, [appOrigin, syncToken, version]);
+  useEffect(() => {
+    if (isLocked) {
+      setConfirmResetOpen(false);
+      setConfigsOpen(false);
+    }
+  }, [isLocked]);
 
-  const maskedPollUrl = useMemo(() => {
-    if (!syncToken) return '';
-    return `${appOrigin}/api/poll?since=${version}&token=${maskSecret(syncToken, 4)}`;
-  }, [appOrigin, syncToken, version]);
+  const effectiveKey = sessionKey ?? licenseKey ?? null;
 
-  const starterScript = useMemo(
-    () => buildStarterScript(source || savedSource, licenseKey, appOrigin, syncToken),
-    [appOrigin, licenseKey, savedSource, source, syncToken]
-  );
-
-  const inGameSyncLua = useMemo(
-    () => buildInGameSyncLua(appOrigin, syncToken),
-    [appOrigin, syncToken]
-  );
+  const starterScript = useMemo(() => buildStarterScript(effectiveKey), [effectiveKey]);
 
   async function refreshConfigsList() {
     const res = await apiFetch<{ configs: SavedConfigMeta[] }>('/api/configs', { token });
     setSavedConfigs(res.configs);
   }
 
+  function applyLuaError(err: unknown, fallback: string) {
+    const apiErr = err as Error & { data?: { error?: string; line?: number | null; column?: number | null } };
+    const rawMsg = apiErr?.data?.error || apiErr.message || fallback;
+    const line = typeof apiErr?.data?.line === 'number' ? apiErr.data.line : null;
+    const column = typeof apiErr?.data?.column === 'number' ? apiErr.data.column : null;
+    const formatted =
+      line && !rawMsg.toLowerCase().includes(`line ${line}`)
+        ? `Line ${line}${column ? `:${column}` : ''}: ${rawMsg}`
+        : rawMsg;
+    setErrorMsg(formatted);
+    setErrorLine(line);
+    onFeedback(`Error: ${formatted}`);
+  }
+
   async function handleApply() {
+    if (isLocked) return;
     setApplying(true);
     setErrorMsg(null);
     setErrorLine(null);
@@ -142,19 +174,42 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
       const msg = `applied v ${res.version}`;
       setStatusNote(msg);
       onFeedback(msg);
+      await refreshVersions();
     } catch (err) {
-      const apiErr = err as Error & { data?: { error?: string; line?: number | null } };
-      const msg = apiErr?.data?.error || apiErr.message || 'Lua validation failed.';
-      setErrorMsg(msg);
-      if (typeof apiErr?.data?.line === 'number') {
-        setErrorLine(apiErr.data.line);
-      }
+      applyLuaError(err, 'Lua validation failed.');
     } finally {
       setApplying(false);
     }
   }
 
+  async function handleRollback(targetVersion: number) {
+    if (isLocked) return;
+    setUndoing(true);
+    setErrorMsg(null);
+    setErrorLine(null);
+    setStatusNote(null);
+    try {
+      const res = await apiFetch<ScriptApplyResponse>('/api/versions/rollback', {
+        method: 'POST',
+        token,
+        body: { version: targetVersion },
+      });
+      setSource(res.source);
+      setSavedSource(res.source);
+      setVersion(res.version);
+      const msg = `restored v${targetVersion} -> v${res.version}`;
+      setStatusNote(msg);
+      onFeedback(msg);
+      await refreshVersions();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Rollback failed.');
+    } finally {
+      setUndoing(false);
+    }
+  }
+
   async function handleConfirmReset() {
+    if (isLocked) return;
     setResetting(true);
     setErrorMsg(null);
     setErrorLine(null);
@@ -170,6 +225,7 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
       const msg = `reset to default v ${res.version}`;
       setStatusNote(msg);
       onFeedback(msg);
+      await refreshVersions();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to reset configuration.');
     } finally {
@@ -179,7 +235,7 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
 
   async function handleSaveNamedConfig(e: React.FormEvent) {
     e.preventDefault();
-    if (!configNameInput.trim()) return;
+    if (isLocked || !configNameInput.trim()) return;
     setConfigsBusy(true);
     setErrorMsg(null);
     setErrorLine(null);
@@ -195,17 +251,14 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
       onFeedback(`Saved "${savedName}".`);
       setStatusNote(`saved "${savedName}"`);
     } catch (err) {
-      const apiErr = err as Error & { data?: { error?: string; line?: number | null } };
-      setErrorMsg(apiErr?.data?.error || apiErr.message || 'Failed to save config.');
-      if (typeof apiErr?.data?.line === 'number') {
-        setErrorLine(apiErr.data.line);
-      }
+      applyLuaError(err, 'Failed to save config.');
     } finally {
       setConfigsBusy(false);
     }
   }
 
   async function handleLoadNamedConfig(name: string) {
+    if (isLocked) return;
     setConfigsBusy(true);
     setErrorMsg(null);
     setErrorLine(null);
@@ -222,6 +275,7 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
       const msg = `loaded "${name}" (v ${res.version})`;
       setStatusNote(msg);
       onFeedback(msg);
+      await refreshVersions();
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Failed to load config.');
     } finally {
@@ -230,6 +284,7 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
   }
 
   async function handleDeleteNamedConfig(name: string) {
+    if (isLocked) return;
     setConfigsBusy(true);
     setErrorMsg(null);
     try {
@@ -243,6 +298,59 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
       setErrorMsg(err instanceof Error ? err.message : 'Failed to delete config.');
     } finally {
       setConfigsBusy(false);
+    }
+  }
+
+  async function handleExportConfig() {
+    setErrorMsg(null);
+    try {
+      const headers: Record<string, string> = {
+        'X-Requested-With': 'CELINE-Dashboard',
+      };
+      if (token) headers['Authorization'] = `Bearer ${token}`;
+      const res = await fetch('/api/export', {
+        method: 'GET',
+        headers,
+        credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        throw new Error(`Export failed with status ${res.status}`);
+      }
+      const text = await res.text();
+      handleDownloadText('celine-config.lua', text);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to export configuration.');
+    }
+  }
+
+  async function handleImportFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || isLocked) return;
+
+    setImporting(true);
+    setErrorMsg(null);
+    setErrorLine(null);
+    setStatusNote(null);
+
+    try {
+      const fileText = await file.text();
+      const res = await apiFetch<ScriptApplyResponse>('/api/import', {
+        method: 'POST',
+        token,
+        body: { source: fileText },
+      });
+      setSource(res.source);
+      setSavedSource(res.source);
+      setVersion(res.version);
+      const msg = `imported "${file.name}" -> v ${res.version}`;
+      setStatusNote(msg);
+      onFeedback(msg);
+      await refreshVersions();
+    } catch (err) {
+      applyLuaError(err, 'Failed to import Lua config.');
+    } finally {
+      setImporting(false);
     }
   }
 
@@ -268,19 +376,8 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
     onFeedback(`Downloaded ${filename}.`);
   }
 
-  const activeSnippetText =
-    snippetTab === 'loader'
-      ? starterScript
-      : snippetTab === 'sync'
-        ? inGameSyncLua
-        : INFINITE_RANGE_PATCH_LUA;
-
-  const activeSnippetFilename =
-    snippetTab === 'loader'
-      ? 'celine_loader.lua'
-      : snippetTab === 'sync'
-        ? 'celine_live_sync.lua'
-        : 'celine_infinite_range_patch.lua';
+  const loaderFilename = 'celine_loader.lua';
+  const latestUndoTarget = versions[0]?.version ?? null;
 
   return (
     <div className="space-y-5">
@@ -289,82 +386,165 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
         aria-label="CELINE Script Config"
         className="bg-[#0D0F13] border border-[#1C2029] rounded-[4px] p-5 sm:p-6"
       >
-        {/* Top Header Bar */}
-        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 pb-4 border-b border-[#1A1E27]">
-          <div className="space-y-1.5 min-w-0">
-            <div className="flex items-center gap-2.5 flex-wrap">
-              <h2 className="text-[19px] font-extrabold tracking-[0.02em] uppercase text-white">
+        {/* Top Header Bar: Title + Connection Row, followed by Action Toolbar Row */}
+        <div className="space-y-3.5 pb-4 border-b border-[#1A1E27]">
+          <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 flex-wrap min-w-0">
+              <h2 className="text-[19px] font-extrabold tracking-[0.02em] uppercase text-white whitespace-nowrap">
                 CELINE SCRIPT
               </h2>
-              <span className="px-2 py-0.5 bg-[#171C25] border border-[#89B4E8]/35 rounded-[3px] text-[10px] font-mono font-bold tracking-[0.12em] uppercase text-[#89B4E8]">
+              <span className="px-2 py-0.5 bg-[#171C25] border border-[#89B4E8]/35 rounded-[3px] text-[10px] font-mono font-bold tracking-[0.12em] uppercase text-[#89B4E8] whitespace-nowrap">
                 SCRIPT
               </span>
               {isDirty && (
-                <span className="text-[10px] font-mono uppercase tracking-[0.1em] text-amber-300">
+                <span className="text-[10px] font-mono uppercase tracking-[0.1em] text-amber-300 whitespace-nowrap">
                   UNAPPLIED EDITS
                 </span>
               )}
             </div>
 
-            <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] font-mono">
+            <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-[11px] font-mono">
               <span
-                className={`inline-flex items-center gap-1.5 tracking-[0.08em] uppercase ${
-                  isGameLive ? 'text-emerald-300' : 'text-[#9AA2B1]'
+                data-testid="connection-status-badge"
+                data-connection-state={connectionGate.state}
+                className={`inline-flex items-center gap-2 px-2.5 py-1 rounded-[3px] border text-[10px] font-bold tracking-[0.08em] whitespace-nowrap ${
+                  connectionGate.tone === 'green'
+                    ? 'bg-emerald-500/12 border-emerald-500/40 text-emerald-300'
+                    : connectionGate.tone === 'amber'
+                      ? 'bg-amber-500/12 border-amber-500/45 text-amber-300'
+                      : 'bg-rose-500/12 border-rose-500/40 text-rose-300'
                 }`}
               >
                 <span
-                  aria-label={isGameLive ? 'In-game sync connected' : 'Waiting for game poll'}
-                  className={`w-2 h-2 rounded-full ${
-                    isGameLive ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]' : 'bg-[#5A6374]'
+                  aria-hidden="true"
+                  className={`w-2 h-2 rounded-full shrink-0 ${
+                    connectionGate.tone === 'green'
+                      ? 'bg-emerald-400 shadow-[0_0_8px_rgba(52,211,153,0.75)]'
+                      : connectionGate.tone === 'amber'
+                        ? 'bg-amber-400'
+                        : 'bg-rose-400'
                   }`}
                 />
-                <span>CONFIG LOADED: LAST SESSION</span>
+                <span>{connectionGate.label}</span>
               </span>
 
-              <span className="text-[#89B4E8] font-semibold tabular-nums">v{version}</span>
+              <span
+                data-testid="config-version-label"
+                className="text-[#89B4E8] font-semibold tabular-nums whitespace-nowrap"
+              >
+                v{version}
+              </span>
 
               {statusNote && (
-                <span role="status" className="text-emerald-300">
+                <span role="status" className="text-emerald-300 whitespace-nowrap">
                   {statusNote}
                 </span>
               )}
             </div>
           </div>
 
-          {/* Three Action Buttons Top-Right */}
-          <div className="flex items-center gap-2 shrink-0 flex-wrap">
-            <button
-              type="button"
-              disabled={loading || resetting}
-              onClick={() => setConfirmResetOpen((prev) => !prev)}
-              className="h-9 px-3.5 bg-[#07080A] border border-rose-500/45 hover:border-rose-400 text-[10px] font-bold tracking-[0.14em] uppercase text-rose-300 rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 transition-colors"
-            >
-              <RotateCcw className="w-3.5 h-3.5" />
-              <span>RESET</span>
-            </button>
+          {/* Action Toolbar: Utility controls (left) + Version History, Undo & Apply (right) */}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <input
+              ref={importInputRef}
+              type="file"
+              accept=".lua,.txt,text/plain"
+              aria-label="Import Lua config file"
+              onChange={handleImportFileChange}
+              className="hidden"
+            />
 
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => setConfigsOpen((prev) => !prev)}
-              className={`h-9 px-3.5 border text-[10px] font-bold tracking-[0.14em] uppercase rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 transition-colors ${
-                configsOpen
-                  ? 'bg-[#171C25] border-[#89B4E8]/50 text-[#89B4E8]'
-                  : 'bg-[#07080A] border-[#1B1F28] hover:border-[#2E3646] text-[#DCE1EA]'
-              }`}
-            >
-              <FolderOpen className="w-3.5 h-3.5" />
-              <span>CONFIGS</span>
-            </button>
+            <div className="flex items-center gap-2 flex-wrap">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={handleExportConfig}
+                title="Export current config as .lua"
+                className="h-9 px-3 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>EXPORT</span>
+              </button>
 
-            <button
-              type="button"
-              disabled={loading || applying}
-              onClick={handleApply}
-              className="h-9 px-4 bg-[#A5CEFF] hover:bg-[#B8D8FF] text-[#090B0E] text-[10px] font-extrabold tracking-[0.14em] uppercase rounded-[3px] disabled:opacity-50 transition-colors"
-            >
-              {applying ? 'APPLYING...' : 'APPLY'}
-            </button>
+              <button
+                type="button"
+                disabled={loading || importing || isLocked}
+                onClick={() => importInputRef.current?.click()}
+                title="Import .lua config file"
+                className="h-9 px-3 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              >
+                <Upload className="w-3.5 h-3.5" />
+                <span>{importing ? 'IMPORTING...' : 'IMPORT'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={loading || isLocked}
+                onClick={() => setConfigsOpen((prev) => !prev)}
+                className={`h-9 px-3 border text-[10px] font-bold tracking-[0.12em] uppercase rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap ${
+                  configsOpen
+                    ? 'bg-[#171C25] border-[#89B4E8]/50 text-[#89B4E8]'
+                    : 'bg-[#07080A] border-[#1B1F28] hover:border-[#2E3646] text-[#DCE1EA]'
+                }`}
+              >
+                <FolderOpen className="w-3.5 h-3.5" />
+                <span>CONFIGS</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={loading || resetting || isLocked}
+                onClick={() => setConfirmResetOpen((prev) => !prev)}
+                className="h-9 px-3 bg-[#07080A] border border-rose-500/45 hover:border-rose-400 text-[10px] font-bold tracking-[0.12em] uppercase text-rose-300 rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>RESET</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-2 flex-wrap">
+              <select
+                aria-label="Version history"
+                value=""
+                disabled={loading || undoing || isLocked || versions.length === 0}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  if (Number.isInteger(val) && val > 0) {
+                    void handleRollback(val);
+                  }
+                }}
+                className="h-9 px-2.5 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-mono font-bold tracking-[0.08em] uppercase text-[#DCE1EA] rounded-[3px] disabled:opacity-40 disabled:cursor-not-allowed focus:outline-none focus:border-[#89B4E8]/60"
+              >
+                <option value="" disabled>
+                  {versions.length === 0 ? 'HISTORY (0)' : `HISTORY (${versions.length})`}
+                </option>
+                {versions.map((v) => (
+                  <option key={v.version} value={v.version}>
+                    v{v.version} · {formatDateTime(v.time)}
+                  </option>
+                ))}
+              </select>
+
+              <button
+                type="button"
+                disabled={loading || undoing || isLocked || latestUndoTarget === null}
+                onClick={() => latestUndoTarget !== null && handleRollback(latestUndoTarget)}
+                title={latestUndoTarget !== null ? `Undo back to v${latestUndoTarget}` : 'No previous version yet'}
+                className="h-9 px-3 bg-[#07080A] border border-[#1B1F28] hover:border-[#89B4E8]/50 text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              >
+                <Undo2 className="w-3.5 h-3.5" />
+                <span>{undoing ? 'UNDOING...' : 'UNDO'}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={loading || applying || isLocked}
+                onClick={handleApply}
+                className="h-9 px-4 bg-[#A5CEFF] hover:bg-[#B8D8FF] text-[#090B0E] text-[10px] font-extrabold tracking-[0.14em] uppercase rounded-[3px] disabled:opacity-40 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              >
+                {applying ? 'APPLYING...' : 'APPLY'}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -486,10 +666,12 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
             <LuaCodeEditor
               value={source}
               onChange={(next) => {
+                if (isLocked) return;
                 setSource(next);
                 if (errorLine) setErrorLine(null);
               }}
               errorLine={errorLine}
+              readOnly={isLocked}
             />
           )}
         </div>
@@ -497,7 +679,8 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
         {/* Editor Footer Notes */}
         <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-[#6E7685]">
           <span>
-            {lineCount} LINES · LUA 5.1 TABLE VALIDATED · IN-PLACE MERGE ({isGameLive ? 'SYNC ACTIVE' : 'IDLE'})
+            {lineCount} LINES · LUA 5.1 TABLE VALIDATED · IN-PLACE MERGE (
+            {isGameLive ? 'SYNC ACTIVE' : connectionGate.state === 'DROPPED' ? 'SYNC DISCONNECTED' : 'SYNC LOCKED'})
           </span>
           <span>
             CustomCursor rebuilds live on apply; restart script if executor restricts GUI calls.
@@ -505,34 +688,36 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
         </div>
       </section>
 
-      {/* In-Game Luau Sync & Starter Loader Card */}
+      {/* Starter Loader Card */}
       <section
-        aria-label="In-Game Luau Sync"
+        aria-label="Starter Loader"
         className="bg-[#0D0F13] border border-[#1C2029] rounded-[4px] p-5 sm:p-6 space-y-4"
       >
         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
           <div>
             <h3 className="text-[15px] font-extrabold tracking-[0.04em] uppercase text-white">
-              IN-GAME SYNC &amp; LOADER
+              STARTER LOADER
             </h3>
             <p className="text-xs text-[#9AA2B1] mt-1">
-              Append the sync loop to the end of <span className="font-mono text-[#DCE1EA]">src.txt</span> or run the starter loader with your current <span className="font-mono text-[#DCE1EA]">shared.Celine</span> table.
+              Personal executor loader bound to your <span className="font-mono text-[#DCE1EA]">SCRIPT_KEY</span>.
             </p>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => handleCopyText(activeSnippetText, snippetTab)}
-              className="h-9 px-3.5 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5"
+              disabled={!starterScript}
+              onClick={() => handleCopyText(starterScript, 'starter loader')}
+              className="h-9 px-3.5 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Copy className="w-3.5 h-3.5" />
               <span>COPY CODE</span>
             </button>
             <button
               type="button"
-              onClick={() => handleDownloadText(activeSnippetFilename, activeSnippetText)}
-              className="h-9 px-3.5 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5"
+              disabled={!starterScript}
+              onClick={() => handleDownloadText(loaderFilename, starterScript)}
+              className="h-9 px-3.5 bg-[#07080A] border border-[#1B1F28] hover:border-[#2E3646] text-[10px] font-bold tracking-[0.12em] uppercase text-[#DCE1EA] rounded-[3px] inline-flex items-center gap-1.5 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <Download className="w-3.5 h-3.5" />
               <span>DOWNLOAD</span>
@@ -540,71 +725,23 @@ export function ScriptConfigPanel({ token, licenseKey, onFeedback }: ScriptConfi
           </div>
         </div>
 
-        {/* Sync Endpoint Input with Copy + Visibility */}
-        <div>
-          <div className="flex items-center justify-between gap-2 mb-1.5">
-            <label
-              htmlFor="sync-poll-endpoint"
-              className="text-[10px] font-semibold tracking-[0.14em] uppercase text-[#6E7685]"
-            >
-              LIVE POLL ENDPOINT (GAME HTTPGET)
-            </label>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => fullPollUrl && handleCopyText(fullPollUrl, 'poll URL')}
-                disabled={!fullPollUrl}
-                aria-label="Copy poll endpoint URL"
-                className="w-7 h-7 bg-[#090B0E] border border-[#1D212B] hover:border-[#323B4D] rounded-[3px] flex items-center justify-center text-[#9AA2B1] hover:text-white disabled:opacity-40"
-              >
-                <Copy className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setRevealSyncUrl((p) => !p)}
-                disabled={!fullPollUrl}
-                aria-label={revealSyncUrl ? 'Hide sync token URL' : 'Reveal sync token URL'}
-                className="w-7 h-7 bg-[#090B0E] border border-[#1D212B] hover:border-[#323B4D] rounded-[3px] flex items-center justify-center text-[#9AA2B1] hover:text-white disabled:opacity-40"
-              >
-                {revealSyncUrl ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-              </button>
-            </div>
+        <div className="flex items-center">
+          <span className="h-8 px-4 inline-flex items-center text-[10px] font-bold tracking-[0.1em] uppercase rounded-[3px] border bg-[#171C25] border-[#89B4E8]/50 text-[#89B4E8]">
+            Starter Loader
+          </span>
+        </div>
+
+        {starterScript ? (
+          <pre className="max-h-56 overflow-auto p-3.5 bg-[#08090C] border border-[#1A1E27] rounded-[3px] font-mono text-[11px] leading-relaxed text-[#B6C0D0] whitespace-pre">
+            {starterScript}
+          </pre>
+        ) : (
+          <div className="p-3.5 bg-[#08090C] border border-[#1A1E27] rounded-[3px] font-mono text-[11px] text-[#6E7685]">
+            {loading
+              ? 'Loading your personal loader...'
+              : 'No license key bound to this account. Register with a license key to generate your loader.'}
           </div>
-
-          <input
-            id="sync-poll-endpoint"
-            type="text"
-            readOnly
-            value={revealSyncUrl ? fullPollUrl : maskedPollUrl}
-            className="w-full h-9 px-3 bg-[#08090C] border border-[#1A1E27] rounded-[3px] font-mono text-[11px] text-[#DCE1EA] focus:outline-none"
-          />
-        </div>
-
-        {/* Snippet Switcher */}
-        <div className="grid grid-cols-3 gap-2">
-          {[
-            { id: 'loader', label: 'Starter Loader' },
-            { id: 'sync', label: 'In-Game Sync (src.txt)' },
-            { id: 'range', label: 'InfiniteRange Patch' },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setSnippetTab(tab.id as typeof snippetTab)}
-              className={`h-8 text-[10px] font-bold tracking-[0.1em] uppercase rounded-[3px] border transition-colors ${
-                snippetTab === tab.id
-                  ? 'bg-[#171C25] border-[#89B4E8]/50 text-[#89B4E8]'
-                  : 'bg-[#07080A] border-[#1B1F28] text-[#9AA2B1] hover:text-white'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-
-        <pre className="max-h-56 overflow-auto p-3.5 bg-[#08090C] border border-[#1A1E27] rounded-[3px] font-mono text-[11px] leading-relaxed text-[#B6C0D0] whitespace-pre">
-          {activeSnippetText}
-        </pre>
+        )}
       </section>
     </div>
   );
